@@ -2,13 +2,22 @@
 import { store } from "./core/store";
 import "./styles/base.css";
 
-// 前端运行时错误直接写到窗口标题，便于外部诊断
-window.addEventListener("error", (e) => {
-  document.title = `ERR|${e.message?.slice(0, 120)}`;
-});
+// 前端运行时错误写进日志文件。此前是写到窗口标题——WebView2 里外部读不到，
+// 等于没有诊断通道。同一窗口 5 秒内只报一次，防止每个心跳都抛错时刷爆日志
+let lastErrorAt = 0;
+function reportError(kind: string, detail: string) {
+  const now = Date.now();
+  if (now - lastErrorAt < 5000) return;
+  lastErrorAt = now;
+  const winName = new URLSearchParams(location.search).get("win") ?? "?";
+  invoke("debug_log", { msg: `jserr ${kind} ${winName}: ${detail.slice(0, 200)}` }).catch(() => {});
+}
+window.addEventListener("error", (e) =>
+  reportError("error", `${e.message} @${e.filename}:${e.lineno}`)
+);
 window.addEventListener("unhandledrejection", (e) => {
   const r = (e as PromiseRejectionEvent).reason;
-  document.title = `REJ|${String(r?.message ?? r).slice(0, 120)}`;
+  reportError("rejection", String(r?.message ?? r));
 });
 
 import { invoke } from "@tauri-apps/api/core";

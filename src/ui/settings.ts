@@ -20,6 +20,12 @@ const LYRIC_STYLES: Array<[string, string, string]> = [
   ["karaoke", "逐字卡拉OK", "逐字点亮 · 精美"],
 ];
 
+const TRANS_MODES: Array<[string, string, string]> = [
+  ["off", "关闭", "只显示原文"],
+  ["auto", "自动", "外语显示中文 · 英语除外"],
+  ["always", "始终", "有译文就显示"],
+];
+
 export function mountSettings() {
   const app = document.getElementById("app")!;
   const s = store.settings;
@@ -45,6 +51,18 @@ export function mountSettings() {
         <h2>歌词样式</h2>
         <div class="seg" id="seg-lyric">
           ${LYRIC_STYLES.map(
+            ([v, t, d]) => `
+            <button class="seg-card" data-v="${v}">
+              <b>${t}</b><i>${d}</i>
+            </button>`
+          ).join("")}
+        </div>
+      </section>
+
+      <section>
+        <h2>歌词翻译</h2>
+        <div class="seg three" id="seg-trans">
+          ${TRANS_MODES.map(
             ([v, t, d]) => `
             <button class="seg-card" data-v="${v}">
               <b>${t}</b><i>${d}</i>
@@ -131,7 +149,7 @@ export function mountSettings() {
   }
 
   // 形态 / 歌词样式 分段选择
-  function bindSeg(id: string, key: "mode" | "lyric_style") {
+  function bindSeg(id: string, key: "mode" | "lyric_style" | "lyric_trans") {
     const seg = app.querySelector(`#${id}`) as HTMLDivElement;
     const sync = () => {
       seg.querySelectorAll(".seg-card").forEach((el) => {
@@ -149,6 +167,7 @@ export function mountSettings() {
   }
   bindSeg("seg-mode", "mode");
   bindSeg("seg-lyric", "lyric_style");
+  bindSeg("seg-trans", "lyric_trans");
 
   // 滑杆
   const bindRange = (

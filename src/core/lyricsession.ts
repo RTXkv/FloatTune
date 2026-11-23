@@ -24,8 +24,8 @@ export interface LoadedLyrics {
   coverB64: string;
 }
 
-/** 失败分类：net = 网络/接口不可达（可重试）；nomatch / nolyric = 结论性失败 */
-export type FailKind = "net" | "nomatch" | "nolyric";
+/** 失败分类："" = 没有失败；net = 网络/接口不可达（可重试）；nomatch / nolyric = 结论性失败 */
+export type FailKind = "" | "net" | "nomatch" | "nolyric";
 
 export interface LoadResult {
   lyrics: LoadedLyrics | null;

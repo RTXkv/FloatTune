@@ -119,7 +119,7 @@ body.paused .cover {
 }
 
 body.paused .lyr-anim {
-  animation-play-state: paused;
+  animation-play-state: paused !important;
 }
 
 .lyric .lyric-line {
@@ -184,6 +184,33 @@ body.paused .lyr-anim {
   white-space: nowrap;
   overflow: hidden;
   text-shadow: 0 1px 5px rgba(0, 0, 0, 0.45);
+}
+
+/* 译文副行：主句下方的小字；条形高度不够时由脚本隐藏 */
+.lyric .lyric-trans {
+  font-size: 11px;
+  line-height: 1.25;
+  color: rgba(255, 255, 255, 0.62);
+  text-shadow: 0 1px 5px rgba(0, 0, 0, 0.45);
+  width: max-content;
+  max-width: none;
+  position: relative;
+  white-space: pre;
+  align-self: flex-start;
+  margin: 0 auto;
+}
+
+.lyric .lyric-trans:empty {
+  display: none;
+}
+
+/* 多行渐隐：译文排在当前句与下一句之间 */
+.lyric.multi .lyric-trans {
+  order: 1;
+}
+
+.lyric.multi .l-next {
+  order: 2;
 }
 
 /* 控制按钮：位于条中部，两侧弹性空档对称 */

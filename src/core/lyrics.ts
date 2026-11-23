@@ -8,9 +8,9 @@ import {
   makeTransLookup,
   detectLang,
 } from "./lyricparse";
-import type { LoadResult } from "./lyricsession";
+import { LyricSession, type LoadResult } from "./lyricsession";
 
-export { LyricSession } from "./lyricsession";
+export { LyricSession };
 export type {
   FailKind,
   LoadResult,
@@ -37,6 +37,15 @@ export interface LyricPayload {
   pure_music: boolean | null;
   /** 缓存格式版本 */
   schema: number;
+}
+
+/** 用真实网络与窗口定时器创建歌词请求会话（界面模块使用） */
+export function createLyricSession(): LyricSession {
+  return new LyricSession({
+    fetch: fetchLyrics,
+    setTimer: (fn, ms) => window.setTimeout(fn, ms),
+    clearTimer: (id) => window.clearTimeout(id),
+  });
 }
 
 /** 取一次歌词并解析。不缓存、不重试，结果分类交给 LyricSession */

@@ -46,6 +46,10 @@ h2 {
   gap: 8px;
 }
 
+.seg.three {
+  grid-template-columns: 1fr 1fr 1fr;
+}
+
 .seg-card {
   text-align: left;
   padding: 10px 12px;

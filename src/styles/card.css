@@ -114,9 +114,10 @@ body.paused .cover-sm {
   animation: lyricScroll 8s linear 0.3s forwards;
 }
 
-/* 暂停时冻结滚动动画 */
+/* 暂停时冻结滚动动画。必须 !important：滚动动画是用内联 animation 简写设置的，
+   普通样式表规则压不过内联样式（实测不加时暂停后长句仍在滚） */
 body.paused .lyr-anim {
-  animation-play-state: paused;
+  animation-play-state: paused !important;
 }
 
 .card-lyric .line {
@@ -160,6 +161,30 @@ body.paused .lyr-anim {
 .card-lyric .nxt {
   font-size: 11px;
   color: rgba(255, 255, 255, 0.38);
+}
+
+/* 译文副行：当前句下方的小字。有译文时顶替"下一句"预览，不增加卡片高度 */
+.card-lyric .line.trans {
+  font-size: 11px;
+  line-height: 1.3;
+  color: rgba(255, 255, 255, 0.62);
+  overflow: visible;
+  /* 与当前句同款：可以宽于容器，溢出时整行单向滚动 */
+  display: inline-block;
+  align-self: flex-start;
+  margin: 0 auto;
+  position: relative;
+  white-space: pre;
+  width: max-content;
+  max-width: none;
+}
+
+.card-lyric .line.trans:empty {
+  display: none;
+}
+
+.card-lyric.scroll .line.trans {
+  align-self: center;
 }
 
 @keyframes lyricIn {

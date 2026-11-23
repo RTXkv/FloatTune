@@ -1,11 +1,18 @@
-// 角落毛玻璃卡片：封面(动态取色) + 歌名/歌手 + 歌词 + 进度 + 控制 + 音量
+// 角落毛玻璃卡片：封面(动态取色) + 歌名/歌手 + 歌词(+译文) + 进度 + 控制
 import "../styles/card.css";
 import { store } from "../core/store";
 import { PositionClock, fmtTime } from "../core/clock";
-import { loadLyrics, currentLineIndex, LyricLine, lastFailKind } from "../core/lyrics";
-import { renderKaraoke, currentKaraokeIndex, KaraokeLine } from "../core/karaoke";
-import { restartLyricScroll, stopLyricScroll } from "./marquee";
-import { marqueeSetPlaying } from "./marquee";
+import { createLyricSession, type LoadedLyrics } from "../core/lyrics";
+import {
+  currentLineIndex,
+  shouldShowTrans,
+  type KaraokeLine,
+  type LyricLang,
+  type LyricLine,
+} from "../core/lyricparse";
+import { renderKaraoke, currentKaraokeIndex } from "../core/karaoke";
+import { restartLyricScroll, stopLyricScroll, marqueeSetPlaying } from "./marquee";
+import { createSubLine } from "./subline";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -57,6 +64,10 @@ function extractAccent(dataUrl: string): Promise<[number, number, number]> {
     img.src = dataUrl;
   });
 }
+
+/** 日志心跳间隔（tick 数）：100 × 100ms = 10 秒一条。此前卡片窗口漏了 tick++，
+ *  实际每 100ms 写一条日志，十几分钟就把日志文件刷满轮转掉 */
+const HEARTBEAT_EVERY = 100;
 
 export function mountCard() {
   const app = document.getElementById("app")!;
@@ -142,12 +153,12 @@ export function mountCard() {
   const coverSm = app.querySelector("#cover-sm") as HTMLDivElement;
   const titleEl = app.querySelector(".title") as HTMLDivElement;
   const artistEl = app.querySelector(".artist") as HTMLDivElement;
+  const lyricBox = app.querySelector(".card-lyric") as HTMLDivElement;
   let lineCur = app.querySelector(".line.cur") as HTMLDivElement;
   let lineNxt = app.querySelector(".line.nxt") as HTMLDivElement;
   const fillEl = app.querySelector(".fill") as HTMLDivElement;
   const timeEl = app.querySelector(".time") as HTMLDivElement;
   const playBtn = app.querySelector("#c-play") as HTMLButtonElement;
-
 
   // 自绘拖动：跟随鼠标移动窗口（不触发系统 Snap 分屏提示）
   app.querySelectorAll<HTMLElement>(".dz").forEach((el) => {
@@ -181,6 +192,9 @@ export function mountCard() {
     if (el) el.style.opacity = e.payload ? "" : "0.004";
     if (e.payload) setTimeout(() => reportRegions(), 120);
   });
+
+  // ---------- 歌词 ----------
+  const session = createLyricSession();
   let lyricLines: LyricLine[] = [];
   let karLines: KaraokeLine[] = [];
   let scrollLines: Array<{
@@ -189,15 +203,24 @@ export function mountCard() {
     text: string;
     karLine: KaraokeLine | null;
   }> = [];
+  /** 按整句/逐字行首时间查译文；没有译文时恒为空串 */
+  let transAtLrc: (ms: number) => string = () => "";
+  let transAtKar: (ms: number) => string = () => "";
+  let hasTrans = false;
+  let lyricLang: LyricLang = "en";
+  /** 歌词内容版本：切歌 +1，同首歌的歌词被替换（按精确 ID 升级）也 +1 */
+  let lyricVer = 0;
   let lastMk = "";
-  let scrollBuilt = "";
-  let lyricReqKey = "";
   let apiDuration = 0;
   let apiCover = "";
   let lastLyricIdx = -2;
   let lastCover = "";
+  let lastTransMode = "";
+  let lastIcon = "";
   let idleMark = "(´･ω･`)";
   let lastPlaying: boolean | null = null;
+  /** 译文副行：有译文时顶替"下一句"预览，不增加卡片高度 */
+  const sub = createSubLine(lyricBox, "line trans");
 
   function render() {
     const t = store.track;
@@ -205,7 +228,10 @@ export function mountCard() {
     if (!t || !s) return;
 
     clock.syncTrack(t.title);
-    clock.setPlaying(t.status === "playing");
+    const playing = t.status === "playing";
+    clock.setPlaying(playing);
+    // 暂停态：封面变灰、长句滚动冻结（样式表依赖 body.paused）
+    document.body.classList.toggle("paused", !playing);
 
     const cov = apiCover || t.cover_b64 || "";
     if (cov && cov !== lastCover) {
@@ -214,6 +240,8 @@ export function mountCard() {
       coverSm.classList.remove("no-cover");
       coverSm.textContent = "";
       void extractAccent(cov).then(([r, g, b]) => {
+        // 取色是异步的：期间封面可能又换了，别把旧封面的颜色写上去
+        if (lastCover !== cov) return;
         cardEl.style.setProperty("--accent", `rgb(${r},${g},${b})`);
         cardEl.style.setProperty("--accent-soft", `rgba(${r},${g},${b},0.35)`);
       });
@@ -224,24 +252,32 @@ export function mountCard() {
       coverSm.textContent = "♪";
     }
 
-    titleEl.textContent = t.title || "未在播放";
-    artistEl.textContent = t.artist;
-    playBtn.innerHTML = t.status === "playing" ? ICONS.pause : ICONS.play;
-    const playing = t.status === "playing";
+    const title = t.title || "未在播放";
+    if (titleEl.textContent !== title) titleEl.textContent = title;
+    if (artistEl.textContent !== t.artist) artistEl.textContent = t.artist;
+    // 只在图标真的变了时才重写（此前每次状态更新都重写一遍 innerHTML）
+    const icon = playing ? ICONS.pause : ICONS.play;
+    if (icon !== lastIcon) {
+      lastIcon = icon;
+      playBtn.innerHTML = icon;
+    }
     if (playing !== lastPlaying) {
       lastPlaying = playing;
       marqueeSetPlaying(playing);
     }
     lineCur.style.fontSize = `${s.lyric_font_size}px`;
     lineNxt.style.fontSize = `${Math.max(11, s.lyric_font_size - 2)}px`;
+    // 译文开关变了：当前句的副行需要重算
+    if (s.lyric_trans !== lastTransMode) {
+      lastTransMode = s.lyric_trans;
+      lastLyricIdx = -2;
+    }
 
     applyIdleSettings();
   }
 
   // 构建滚动歌词源：逐字优先，无逐字用整句时间
   function buildScroll() {
-    const s = store.settings;
-    if (!s || s.lyric_style !== "scroll") return;
     if (karLines.length > 0) {
       scrollLines = karLines.map((l, i) => ({
         start: l.start,
@@ -257,7 +293,6 @@ export function mountCard() {
         karLine: null,
       }));
     }
-    scrollBuilt = "";
   }
 
   function applyIdleSettings() {
@@ -266,84 +301,82 @@ export function mountCard() {
     cardEl.style.setProperty("--idle-op", String(s.idle_opacity));
   }
 
-  function ensureLyrics() {
-    const t = store.track;
-    const s = store.settings;
-    if (!t || !s) return;
-    const key = `${t.title}|${t.artist}`;
-    if (key === lyricReqKey) return;
-    lyricReqKey = key;
+  /** 切到新歌：清空上一首的歌词显示 */
+  function resetLyrics() {
     lyricLines = [];
     karLines = [];
     scrollLines = [];
-    scrollBuilt = "";
+    transAtLrc = () => "";
+    transAtKar = () => "";
+    hasTrans = false;
+    lyricLang = "en";
+    lyricVer += 1;
     apiDuration = 0;
     apiCover = "";
     lastLyricIdx = -2;
+    lastMk = "";
     idleMark = KAOMOJI[Math.floor(Math.random() * KAOMOJI.length)];
     // 清掉上一首长句的 lyricScroll 残留（forwards 填充会把 transform 钉在
     // 滚动终点，不复位的话纯音乐颜文字会被顶到卡片边缘）
     stopLyricScroll(lineCur);
     lineCur.textContent = idleMark;
     lineNxt.textContent = "";
-    if (s.lyric_style !== "off" && t.title) {
-      // InfLink 精确 ID 优先（零误配）；时长特征供搜索匹配打分
-      const durHint =
-        t.timeline_valid && t.duration_ms > 0 ? t.duration_ms : null;
-      loadLyrics(t.title, t.artist, durHint, t.song_id ?? null).then((p) => {
-        // 网络抖动 3 秒后自动重试；nomatch/nolyric 是结论性失败，重试只会
-        // 打死搜索接口——留颜文字降级
-        if (!p && lastFailKind === "net") {
-          window.setTimeout(() => {
-            if (lyricReqKey === key) {
-              lyricReqKey = "";
-              ensureLyrics();
-            }
-          }, 3000);
-          return;
-        }
-        // 搜索低置信但 InfLink 可能有精确 ID（封面任务 ~1.2s 后提取到位）：
-        // 2.5s 后检查，拿到 ID 则按 ID 直取重试一次
-        if (!p && lastFailKind === "nomatch") {
-          window.setTimeout(() => {
-            if (lyricReqKey === key && (store.track?.song_id ?? null)) {
-              lyricReqKey = "";
-              ensureLyrics();
-            }
-          }, 2500);
-          return;
-        }
-        if (key !== lyricReqKey || !p) return;
-        lyricLines = p.lines;
-        karLines = p.kar;
-        buildScroll();
-        if (p.duration_ms && !store.track?.timeline_valid) apiDuration = p.duration_ms;
-        if (p.cover_b64) apiCover = p.cover_b64;
-        lastLyricIdx = -2;
-        render();
-      });
-    }
+    sub.clear();
+    render();
   }
 
+  /** 歌词数据就绪（或被更准确的结果替换） */
+  function applyLyrics(l: LoadedLyrics) {
+    lyricLines = l.lines;
+    karLines = l.kar;
+    transAtLrc = l.transAtLrc;
+    transAtKar = l.transAtKar;
+    hasTrans = l.hasTrans;
+    lyricLang = l.lang;
+    lyricVer += 1;
+    buildScroll();
+    if (l.durationMs > 0 && !store.track?.timeline_valid) apiDuration = l.durationMs;
+    if (l.coverB64) apiCover = l.coverB64;
+    lastLyricIdx = -2;
+    lastMk = "";
+    // 内容可能变短：清掉旧行的滚动残留，下一次心跳重新判断
+    stopLyricScroll(lineCur);
+    sub.clear();
+    render();
+  }
+
+  function ensureLyrics() {
+    const t = store.track;
+    const s = store.settings;
+    if (!t || !s) return;
+    session.ensure(t, s.lyric_style !== "off", { onReset: resetLyrics, onLoaded: applyLyrics });
+  }
+
+  /** 滚动歌词样式切换时歌词容器的两套结构互转（行结构 ↔ 单条横条） */
   function applyStyleScroll() {
     const s = store.settings;
     if (!s) return;
-    const lyricBox = app.querySelector(".card-lyric") as HTMLDivElement;
-    if (s.lyric_style === "scroll") {
-      lyricBox.classList.add("scroll");
-      if (lyricBox.querySelector(".line")) {
-        lyricBox.innerHTML = "";
-        scrollBuilt = "";
-      }
+    const scroll = s.lyric_style === "scroll";
+    lyricBox.classList.toggle("scroll", scroll);
+    if (scroll) {
+      if (lyricBox.querySelector(".line")) lyricBox.innerHTML = "";
+    } else if (lyricBox.querySelector(".lstrip")) {
+      lyricBox.innerHTML = '<div class="line cur">♪</div><div class="line nxt"></div>';
+      lineCur = app.querySelector(".card-lyric .line.cur") as HTMLDivElement;
+      lineNxt = app.querySelector(".card-lyric .line.nxt") as HTMLDivElement;
+      lastLyricIdx = -2;
+    }
+  }
+
+  /** 副行：有译文显示译文，否则显示"下一句"预览 */
+  function setSecondLine(trans: string, durMs: number, next: string) {
+    if (trans) {
+      lineNxt.style.display = "none";
+      sub.set(trans, durMs, lineCur);
     } else {
-      lyricBox.classList.remove("scroll");
-      if (lyricBox.querySelector(".lstrip")) {
-        lyricBox.innerHTML = '<div class="line cur">♪</div><div class="line nxt"></div>';
-        lineCur = app.querySelector(".line.cur") as HTMLDivElement;
-        lineNxt = app.querySelector(".line.nxt") as HTMLDivElement;
-        scrollBuilt = "";
-        lastLyricIdx = -2;
-      }
+      sub.clear();
+      lineNxt.style.display = "";
+      lineNxt.textContent = next;
     }
   }
 
@@ -354,11 +387,13 @@ export function mountCard() {
     if (s.lyric_style === "off") {
       lineCur.style.display = "none";
       lineNxt.style.display = "none";
+      sub.clear();
       return;
     }
+    const showTrans = hasTrans && shouldShowTrans(s.lyric_trans, lyricLang);
     if (s.lyric_style === "scroll") {
       if (karLines.length === 0 && lyricLines.length === 0) return;
-      highlightScroll(pos);
+      highlightScroll(pos, showTrans);
       return;
     }
     lineCur.style.display = "";
@@ -368,16 +403,18 @@ export function mountCard() {
       const line = idx >= 0 ? karLines[idx] : karLines[0] ?? null;
       renderKaraoke(lineCur, line, pos, idleMark);
       // 长句单向整行滚动：从行首滚到行尾，尾部停留
-      const mk = line ? String(line.start) : "";
+      const mk = line ? `${lyricVer}|${line.start}` : "";
       if (lastMk !== mk) {
         lastMk = mk;
         restartLyricScroll(lineCur, line ? line.dur : 8000);
-
       }
-      lineNxt.textContent =
+      setSecondLine(
+        line && showTrans ? transAtKar(line.start) : "",
+        line ? line.dur : 8000,
         idx >= 0 && idx + 1 < karLines.length
           ? karLines[idx + 1].words.map((w) => w.text).join("")
-          : "";
+          : ""
+      );
       return;
     }
     if (lyricLines.length === 0) return;
@@ -389,7 +426,7 @@ export function mountCard() {
       lineCur.classList.remove("swap");
       void lineCur.offsetWidth;
       lineCur.classList.add("swap");
-      lineCur.textContent = text; // ← 此前丢失的关键赋值：没有它行内容永远停留在颜文字
+      lineCur.textContent = text;
     }
     // LRC 行同样单向整行滚动（时长 = 本句到下一句的时间）
     const durMs =
@@ -397,27 +434,28 @@ export function mountCard() {
         ? Math.max(2000, lyricLines[idx + 1].time - lyricLines[idx].time)
         : 8000;
     restartLyricScroll(lineCur, durMs);
-    lineNxt.textContent = idx >= 0 && idx + 1 < lyricLines.length ? lyricLines[idx + 1].text : "";
+    setSecondLine(
+      idx >= 0 && showTrans ? transAtLrc(lyricLines[idx].time) : "",
+      durMs,
+      idx >= 0 && idx + 1 < lyricLines.length ? lyricLines[idx + 1].text : ""
+    );
   }
 
-  // 滚动歌词：单行横条。逐字歌跟字居中；无逐字按句时长匀速滚动
-  function highlightScroll(pos: number) {
-    const s = store.settings;
-    if (!s) return;
+  // 滚动歌词：单行横条。逐字歌跟字点亮；无逐字按句时长匀速滚动
+  function highlightScroll(pos: number, showTrans: boolean) {
     if (karLines.length === 0 && lyricLines.length === 0) {
-      const lyricBox0 = app.querySelector(".card-lyric") as HTMLDivElement;
-      if (lyricBox0.textContent !== idleMark) {
-        lyricBox0.innerHTML = "";
+      if (lyricBox.textContent !== idleMark) {
+        lyricBox.innerHTML = "";
         const span = document.createElement("span");
         span.className = "lstrip";
         span.textContent = idleMark;
-        lyricBox0.appendChild(span);
+        lyricBox.appendChild(span);
       }
       return;
     }
     lineNxt.style.display = "none";
 
-    // 构建一次性 DOM：当前行的字条（切换行时重建）
+    // 当前行（未到第一句时显示第一句，不点亮）
     let idx = -1;
     for (let i = scrollLines.length - 1; i >= 0; i--) {
       if (scrollLines[i].start <= pos) {
@@ -427,12 +465,14 @@ export function mountCard() {
     }
     if (idx < 0) idx = 0;
     const cur = scrollLines[idx];
-    const stripKey = `${lyricReqKey}|${idx}`;
-    let strip = app.querySelector(".lstrip") as HTMLDivElement | null;
+    if (!cur) return;
+
+    // 切换行时重建 DOM
+    const stripKey = `${lyricVer}|${idx}`;
+    let strip = lyricBox.querySelector(".lstrip") as HTMLElement | null;
     if (!strip || strip.dataset.key !== stripKey) {
-      const lyricBox0 = app.querySelector(".card-lyric") as HTMLDivElement;
-      lyricBox0.innerHTML = '<div class="lstrip"></div>';
-      strip = app.querySelector(".lstrip") as HTMLDivElement;
+      lyricBox.innerHTML = '<div class="lstrip"></div>';
+      strip = lyricBox.querySelector(".lstrip") as HTMLElement;
       strip.dataset.key = stripKey;
       if (cur.karLine) {
         for (const w of cur.karLine.words) {
@@ -446,19 +486,23 @@ export function mountCard() {
       }
     }
 
-    const lyricBox0 = app.querySelector(".card-lyric") as HTMLDivElement;
     // 长句单向整行滚动
-    const mk = `${lyricReqKey}|${idx}`;
-    if (lastMk !== mk) {
-      lastMk = mk;
+    if (lastMk !== stripKey) {
+      lastMk = stripKey;
       restartLyricScroll(strip, cur.end - cur.start);
     }
+    // 译文副行
+    sub.set(
+      showTrans ? (cur.karLine ? transAtKar(cur.start) : transAtLrc(cur.start)) : "",
+      cur.end - cur.start,
+      strip
+    );
     // 逐字进度点亮（值不变不写，减少高频样式重算）
     if (cur.karLine) {
-      const spans = strip.querySelectorAll<HTMLElement>(".kw");
+      const spans = strip.children;
       const t = Math.max(cur.start, Math.min(pos, cur.end));
       cur.karLine.words.forEach((wd, i) => {
-        const sp = spans[i];
+        const sp = spans[i] as HTMLElement | undefined;
         if (!sp) return;
         const pr = Math.max(0, Math.min(1, (t - wd.start) / wd.dur)).toFixed(3);
         if (sp.style.getPropertyValue("--p") !== pr) {
@@ -495,6 +539,7 @@ export function mountCard() {
   setInterval(() => {
     const t = store.track;
     if (!t) return;
+    tick += 1;
     // 暂停时把进度回吸到最后一个真实位置（InfLink 停止推送前的那一下）；
     // timeline 已失效（InfLink 掉线）时不回吸，防止吸到残留位置
     if (t.status !== "playing" && t.timeline_valid && lastRealPos >= 0 && lastRealApplied !== lastRealPos) {
@@ -511,9 +556,9 @@ export function mountCard() {
     const posShown = Math.max(0, pos);
     timeEl.textContent = `${fmtTime(posShown)} / ${dur > 0 ? fmtTime(dur) : "--:--"}`;
     highlight(pos);
-    if (tick % 16 === 0) {
+    if (tick % HEARTBEAT_EVERY === 0) {
       invoke("debug_log", {
-        msg: `state st=${t.status} pos=${Math.round(clock.nowMs())} ll=${lyricLines.length} kl=${karLines.length} cur="${lineCur.textContent.slice(0, 24)}" nxt="${lineNxt.textContent.slice(0, 24)}"`,
+        msg: `state st=${t.status} pos=${Math.round(clock.nowMs())} ll=${lyricLines.length} kl=${karLines.length} lang=${lyricLang} cur="${lineCur.textContent.slice(0, 24)}"`,
       }).catch(() => {});
     }
   }, 100);

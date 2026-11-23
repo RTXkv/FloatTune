@@ -20,6 +20,8 @@ export interface TrackSnapshot {
 export interface Settings {
   mode: string;
   lyric_style: string;
+  /** 歌词翻译: off | auto | always */
+  lyric_trans: string;
   active_opacity: number;
   idle_dim: boolean;
   idle_opacity: number;
@@ -37,6 +39,9 @@ export interface Settings {
 }
 
 type Listener = () => void;
+
+/** 监听器异常落日志的限流：同一窗口 5 秒内只报一次，防止每个心跳都抛错时刷爆日志 */
+let lastListenerErrorAt = 0;
 
 class Store {
   track: TrackSnapshot | null = null;
@@ -56,6 +61,11 @@ class Store {
       } catch (e) {
         // 单个窗口的渲染异常不能杀死其他更新
         console.error("[store] listener error", e);
+        const now = Date.now();
+        if (now - lastListenerErrorAt > 5000) {
+          lastListenerErrorAt = now;
+          invoke("debug_log", { msg: `listener error: ${String(e).slice(0, 200)}` }).catch(() => {});
+        }
       }
     }
   }
