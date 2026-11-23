@@ -161,11 +161,12 @@ pub fn send_media_key(vk: VIRTUAL_KEY) {
 struct CoInitGuard;
 
 impl CoInitGuard {
-    fn new() -> Self {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
-        Self
+    /// 初始化 COM（MTA）。返回 None = 初始化失败（例如该线程已是 STA：
+    /// RPC_E_CHANGED_MODE），此时没有可配对的引用，**不能**调用 CoUninitialize，
+    /// 否则会把别的代码的引用计数减掉
+    fn new() -> Option<Self> {
+        let ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        ok.then_some(Self)
     }
 }
 
@@ -190,13 +191,15 @@ pub fn spawn(
     rx: Receiver<QueuedCommand>,
     snapshot: Arc<Mutex<TrackSnapshot>>,
 ) {
+    // 命令 worker 需要读"已判定的播放状态"来决定播放/暂停的方向
+    let snapshot_for_worker = snapshot.clone();
     std::thread::Builder::new()
         .name("smtc-watch".into())
         .spawn(move || watch(app, snapshot))
         .expect("spawn smtc watcher");
     std::thread::Builder::new()
         .name("command-worker".into())
-        .spawn(move || command_worker(rx))
+        .spawn(move || command_worker(rx, snapshot_for_worker))
         .expect("spawn command worker");
 }
 
@@ -211,7 +214,7 @@ pub fn spawn(
 ///
 /// SMTC manager 创建失败时按 5s→30s 指数退避重试；退避期间到达的命令
 /// 走媒体键兜底路径执行，不积压。
-fn command_worker(rx: Receiver<QueuedCommand>) {
+fn command_worker(rx: Receiver<QueuedCommand>, snapshot: Arc<Mutex<TrackSnapshot>>) {
     let _com = CoInitGuard::new();
     let mut manager: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
     let mut seq: u64 = 0;
@@ -257,15 +260,17 @@ fn command_worker(rx: Receiver<QueuedCommand>) {
                 Err(_) => break,
             }
         }
-        seq += 1;
+        // 命令 ID 连续分配：本批占用 first_id..=seq（此前每批都从同一个 seq 起算，
+        // 日志里的区间会互相重叠）
+        let first_id = seq + 1;
+        seq += batch.len() as u64;
         let waited_ms = first.enqueued_at.elapsed().as_millis();
         let t0 = Instant::now();
-        let last_id = seq + batch.len() as u64 - 1;
-        execute_batch(manager.as_ref(), &batch, seq);
+        execute_batch(manager.as_ref(), &batch, first_id, &snapshot);
         crate::flog!(
             "[cmd#{}..{}] batch n={} waited={}ms exec={}ms",
+            first_id,
             seq,
-            last_id,
             batch.len(),
             waited_ms,
             t0.elapsed().as_millis()
@@ -286,10 +291,11 @@ fn kind_of(cmd: MediaCommand) -> u8 {
 fn execute_batch(
     manager: Option<&GlobalSystemMediaTransportControlsSessionManager>,
     batch: &[QueuedCommand],
-    seq: u64,
+    first_id: u64,
+    snapshot: &Arc<Mutex<TrackSnapshot>>,
 ) {
-    let id = format!("cmd#{}", seq);
-    let session = manager.and_then(smtc_session);
+    let id = format!("cmd#{}", first_id);
+    let session = manager.and_then(find_media_session);
     match batch[0].cmd {
         MediaCommand::PlayPause => {
             if batch.len().is_multiple_of(2) {
@@ -302,7 +308,7 @@ fn execute_batch(
                 return;
             }
             match manager {
-                Some(m) => handle_playpause(m, session.as_ref(), id),
+                Some(m) => handle_playpause(m, session.as_ref(), id, snapshot),
                 None => {
                     crate::flog!("[{}] no smtc manager, media key toggle", id);
                     send_media_key(VK_MEDIA_PLAY_PAUSE);
@@ -312,11 +318,23 @@ fn execute_batch(
         MediaCommand::Next | MediaCommand::Prev => match manager {
             Some(m) => handle_skip_n(m, session.as_ref(), batch[0].cmd, batch.len(), id),
             None => {
-                crate::flog!("[{}] no smtc manager, media key {:?}", id, batch[0].cmd);
-                send_media_key(match batch[0].cmd {
+                // 连点 N 次就发 N 次媒体键，保留用户意图（与有 manager 时一致）
+                let vk = match batch[0].cmd {
                     MediaCommand::Next => VK_MEDIA_NEXT_TRACK,
                     _ => VK_MEDIA_PREV_TRACK,
-                });
+                };
+                crate::flog!(
+                    "[{}] no smtc manager, media key {:?}×{}",
+                    id,
+                    batch[0].cmd,
+                    batch.len()
+                );
+                for i in 0..batch.len() {
+                    if i > 0 {
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    send_media_key(vk);
+                }
             }
         },
     }
@@ -369,6 +387,16 @@ fn watch(app: tauri::AppHandle, snapshot: Arc<Mutex<TrackSnapshot>>) {
                 (None, None)
             }
         };
+
+        // 2.5 曲目变化先行判定：这里只更新 title_changed_at，完整处理（快照/事件/
+        //     封面）放在本拍末尾。这样切歌当拍的静音立即享受切歌宽限——否则回退
+        //     模式下每次切歌会先闪一拍 paused 再翻回 playing
+        let title_key: Option<(String, String)> =
+            raw_title.as_ref().and_then(|r| parse_window_title(r));
+        let track_is_new = title_key.as_ref() != last_title_key.as_ref();
+        if track_is_new {
+            title_changed_at = Instant::now();
+        }
 
         // 3. 状态判定（自适应）：
         //    - InfLink 在位（timeline 有效）：raw 即时可信，直接采用
@@ -500,11 +528,9 @@ fn watch(app: tauri::AppHandle, snapshot: Arc<Mutex<TrackSnapshot>>) {
         }
 
         // 5. 曲目差分（窗口标题 "歌名 - 歌手"）
-        if let Some(raw) = &raw_title {
-            if let Some((title, artist)) = parse_window_title(raw) {
-                let key = (title.clone(), artist.clone());
-                if last_title_key.as_ref() != Some(&key) {
-                    title_changed_at = Instant::now();
+        if track_is_new {
+            if let Some((title, artist)) = title_key.as_ref() {
+                {
                     crate::flog!(
                         "[smtc] track -> {} / {} (t+{}ms)",
                         title,
@@ -513,8 +539,8 @@ fn watch(app: tauri::AppHandle, snapshot: Arc<Mutex<TrackSnapshot>>) {
                     );
                     {
                         let mut snap = snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                        snap.title = title;
-                        snap.artist = artist;
+                        snap.title = title.clone();
+                        snap.artist = artist.clone();
                         snap.album.clear();
                         // 旧歌封面立即清除（SMTC 封面流更新慢半拍，不清会残留旧封面；
                         // 纯音乐时前端没有 API 封面兜底，必须靠这里清干净）
@@ -530,7 +556,7 @@ fn watch(app: tauri::AppHandle, snapshot: Arc<Mutex<TrackSnapshot>>) {
                     }
                     let snap = snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     let _ = app.emit("smtc:track", &snap);
-                    last_title_key = Some(key);
+                    last_title_key = Some((title.clone(), artist.clone()));
 
                     // 慢路径：后台取封面（单飞，卡住也不影响状态）
                     kick_cover(&app, &snapshot, &manager, &cover_busy);
@@ -648,61 +674,77 @@ fn kick_cover(
         .name("cover-fetch".into())
         .spawn(move || {
             let _com = CoInitGuard::new();
-            // 本次封面任务所属的歌曲代际：重试窗口（最长 ~7s）内用户再切歌时，
-            // 旧任务的写入必须作废（generation 是比标题更严格的归属校验）
-            let gen = snapshot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .track_generation;
-            // 最多 6 次 × 1.2s（网易云封面流慢半拍；单次请求可能挂起数秒）。
-            // 每次先校验 SMTC 元数据标题已跟上当前歌——元数据还是上一首时
-            // 取到的封面必然也是旧的，"成功即停"会让旧封面永久停留
-            for attempt in 0..6u32 {
-                let cur_gen = snapshot
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .track_generation;
-                if cur_gen != gen {
-                    // 已切歌：新歌有自己的封面任务，本任务全部作废
-                    break;
+            let cur_gen = |snap: &Arc<Mutex<TrackSnapshot>>| {
+                snap.lock().unwrap_or_else(|e| e.into_inner()).track_generation
+            };
+            // 本任务当前服务的歌曲代际
+            let mut gen = cur_gen(&snapshot);
+            let mut attempt = 0u32;
+            loop {
+                let now_gen = cur_gen(&snapshot);
+                if now_gen != gen {
+                    // 任务在途时又切了歌。新歌的 kick 会被 busy 挡掉，所以这里
+                    // 不能"作废退出"（那样新歌永远拿不到封面和歌曲 ID），而是
+                    // 由本线程原地转去服务新歌
+                    gen = now_gen;
+                    attempt = 0;
+                    crate::flog!("[smtc] cover task re-armed for generation {}", gen);
                 }
-                let props = find_session_props(&manager);
-                if let Some(props) = props {
+                if let Some(props) = find_session_props(&manager) {
                     let ptitle = props.Title().map(|x| x.to_string()).unwrap_or_default();
                     let cur_title = snapshot
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .title
                         .clone();
-                    let stale = norm_loose(&ptitle) != norm_loose(&cur_title);
-                    if !stale {
-                        // 元数据已跟上当前歌：提取 InfLink 歌曲精确 ID（genre 字段
-                        // NCM-{ID}），供歌词管线跳过搜索匹配
-                        if let Some(sid) = extract_ncm_id(&props) {
-                            crate::flog!("[smtc] InfLink song_id={} extracted", sid);
+                    // 元数据标题还是上一首时，封面必然也是旧的——等下一轮
+                    if norm_loose(&ptitle) == norm_loose(&cur_title) {
+                        // InfLink 歌曲精确 ID（genre 字段 NCM-{ID}）：一拿到就通知
+                        // 前端，歌词可按 ID 取，不必等封面下载完成
+                        let sid = extract_ncm_id(&props);
+                        let id_changed = {
                             let mut s = snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                            if s.track_generation == gen {
-                                s.song_id = Some(sid);
+                            if s.track_generation == gen && s.song_id != sid {
+                                s.song_id = sid;
+                                sid.is_some()
+                            } else {
+                                false
                             }
+                        };
+                        if let (true, Some(sid)) = (id_changed, sid) {
+                            crate::flog!("[smtc] InfLink song_id={} extracted", sid);
+                            let s = snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                            let _ = app.emit("smtc:track", &s);
                         }
                         if let Ok(cov) = fetch_cover(&props) {
-                            {
+                            let applied = {
                                 let mut s = snapshot.lock().unwrap_or_else(|e| e.into_inner());
                                 if s.track_generation == gen {
                                     s.cover_b64 = Some(cov);
+                                    true
+                                } else {
+                                    false
                                 }
+                            };
+                            if applied {
+                                let s = snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                let _ = app.emit("smtc:track", &s);
+                                break;
                             }
-                            let s = snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                            let _ = app.emit("smtc:track", &s);
-                            break;
+                            // 下载期间又切歌：回到循环头转去服务新歌
+                            continue;
                         }
                     }
                 }
-                if attempt == 5 {
-                    // 放弃：cover_b64 保持 None（切歌时已清），前端走 API 封面兜底
-                    let s = snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    let _ = app.emit("smtc:track", &s);
+                if attempt >= 5 {
+                    // 放弃：cover_b64 保持 None，前端走搜索得到的封面兜底
+                    if cur_gen(&snapshot) == gen {
+                        let s = snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let _ = app.emit("smtc:track", &s);
+                    }
+                    break;
                 }
+                attempt += 1;
                 std::thread::sleep(Duration::from_millis(1200));
             }
             busy.store(false, Ordering::Relaxed);
@@ -740,14 +782,6 @@ fn find_session_props(
         }
     }
     None
-}
-
-/// 发送 SMTC 指令（只发不发结果判定）
-/// 获取网易云的 SMTC 会话（定向指令用）
-fn smtc_session(
-    manager: &GlobalSystemMediaTransportControlsSessionManager,
-) -> Option<windows::Media::Control::GlobalSystemMediaTransportControlsSession> {
-    find_media_session(manager)
 }
 
 fn try_smtc_once(
@@ -843,18 +877,26 @@ fn handle_playpause(
     m: &GlobalSystemMediaTransportControlsSessionManager,
     session: Option<&windows::Media::Control::GlobalSystemMediaTransportControlsSession>,
     id: String,
+    snapshot: &Arc<Mutex<TrackSnapshot>>,
 ) {
+    // 方向依据"已判定的播放状态"（与界面按钮图标一致），而不是原始 SMTC 状态：
+    // InfLink 掉线的回退模式下原始状态滞后 11-20 秒，按它定方向会把暂停发成播放
+    let effective = snapshot.lock().unwrap_or_else(|e| e.into_inner()).status.clone();
     let before = smtc_raw_status(m);
-    let plan = plan_playpause(before.as_deref());
+    let plan = plan_playpause(match effective.as_str() {
+        "playing" | "paused" | "stopped" => Some(effective.as_str()),
+        _ => before.as_deref(),
+    });
     let expect: &str = match &plan {
         PlayPauseAction::DirectedPlay => "playing",
         PlayPauseAction::DirectedPause => "paused",
         PlayPauseAction::Toggle => "",
     };
     crate::flog!(
-        "[{}] playpause plan={:?} before={:?}",
+        "[{}] playpause plan={:?} effective={} raw={:?}",
         id,
         plan,
+        effective,
         before.as_deref().unwrap_or("unknown")
     );
     // 验证目标：定向模式验证"达到期望状态"，toggle 模式验证"与 before 不同"

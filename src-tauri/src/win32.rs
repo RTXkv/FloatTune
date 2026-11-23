@@ -85,7 +85,8 @@ pub fn local_time_str() -> String {
 }
 
 /// 前台窗口是否为全屏应用（用于自动避让）
-pub fn foreground_fullscreen() -> bool {    unsafe {
+pub fn foreground_fullscreen() -> bool {
+    unsafe {
         let fg = GetForegroundWindow();
         if fg.0.is_null() || fg == GetDesktopWindow() {
             return false;
