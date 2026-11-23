@@ -242,6 +242,8 @@ fn set_settings(app: tauri::AppHandle, state: tauri::State<AppState>, settings: 
         // 位置记忆由窗口拖动维护，设置窗口不动它
         let mut new = settings;
         new.positions = cur.positions.clone();
+        // 与加载时同一套校验：设置窗口/托盘传入的值同样钳回安全区间
+        settings::sanitize(&mut new);
         *cur = new;
     }
     if autostart_changed {

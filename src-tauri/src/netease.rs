@@ -377,6 +377,67 @@ pub struct LyricPayload {
     /// 封面已转好的 data URL（缓存后离线可用）
     pub cover_b64: Option<String>,
     pub source: String,
+    /// 逐句中文翻译（LRC 格式，时间戳对齐 lrc）
+    #[serde(default)]
+    pub tlyric: String,
+    /// 逐字歌词对应的中文翻译（LRC 格式，时间戳对齐 yrc 行首）
+    #[serde(default)]
+    pub ytlrc: String,
+    /// 网易标注的纯音乐标志（接口未提供时为 None）
+    #[serde(default)]
+    pub pure_music: Option<bool>,
+    /// 缓存格式版本：低于当前版本的缓存条目缺字段，视为过期并联网重取
+    #[serde(default)]
+    pub schema: u32,
+}
+
+/// 歌词缓存格式版本。v0 = 引入翻译字段之前的条目（没有翻译）；
+/// 旧条目下次播放时自动重取一次并覆盖。
+const LYRIC_SCHEMA: u32 = 1;
+
+/// 歌词接口的原始返回（解析在前端做，这里只负责取字段）
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LyricRaw {
+    pub lrc: String,
+    pub timed: Option<String>,
+    pub tlyric: String,
+    pub ytlrc: String,
+    pub pure_music: Option<bool>,
+}
+
+/// 从 v1 响应取各歌词块。响应结构异常时对应字段为空，绝不 panic
+fn parse_v1(v1: &serde_json::Value) -> LyricRaw {
+    let get = |key: &str| -> Option<String> {
+        v1.get(key)
+            .and_then(|k| k.get("lyric"))
+            .and_then(|l| l.as_str())
+            .map(str::to_string)
+            .filter(|s| !s.is_empty())
+    };
+    LyricRaw {
+        lrc: get("lrc").unwrap_or_default(),
+        timed: get("yrc").or_else(|| get("qrc")).or_else(|| get("ttml")),
+        tlyric: get("tlyric").unwrap_or_default(),
+        ytlrc: get("ytlrc").unwrap_or_default(),
+        pure_music: v1.get("pureMusic").and_then(|v| v.as_bool()),
+    }
+}
+
+/// 从老接口响应取歌词块
+fn parse_legacy(legacy: &serde_json::Value) -> LyricRaw {
+    let get = |key: &str| -> Option<String> {
+        legacy
+            .get(key)
+            .and_then(|k| k.get("lyric"))
+            .and_then(|l| l.as_str())
+            .map(str::to_string)
+            .filter(|s| !s.is_empty())
+    };
+    LyricRaw {
+        lrc: get("lrc").unwrap_or_default(),
+        tlyric: get("tlyric").unwrap_or_default(),
+        ..Default::default()
+    }
 }
 
 impl NeteaseClient {
@@ -459,71 +520,63 @@ impl NeteaseClient {
         ))
     }
 
-    /// 拉取歌词：优先 v1 接口（可能含逐字 yrc/qrc/ttml），回退老接口。
-    /// Err = 两个接口都网络失败（前端可重试）；Ok 空串 = 确实没有歌词（不重试）
-    pub async fn fetch_lyric(&self, id: u64) -> Result<(String, Option<String>), String> {
+    /// 拉取歌词：优先 v1 接口（原文 + 逐字 + 翻译），回退老接口。
+    /// Err = 两个接口都网络失败（前端可重试）；Ok 且原文为空 = 确实没有歌词（不重试）
+    pub async fn fetch_lyric(&self, id: u64) -> Result<LyricRaw, String> {
         let id_s = id.to_string();
-        let v1: serde_json::Value =
-            get_json_with_retry(
-                self,
-                "https://music.163.com/api/song/lyric/v1",
-                &[
-                    ("os", "pc".into()),
-                    ("id", id_s.clone()),
-                    ("lv", "-1".into()),
-                    ("kv", "-1".into()),
-                    ("tv", "-1".into()),
-                    ("rv", "-1".into()),
-                    ("yv", "-1".into()),
-                    ("yt", "-1".into()),
-                ],
-            )
-            .await
-            .unwrap_or(serde_json::Value::Null);
+        let v1: serde_json::Value = get_json_with_retry(
+            self,
+            "https://music.163.com/api/song/lyric/v1",
+            &[
+                ("os", "pc".into()),
+                ("id", id_s.clone()),
+                ("lv", "-1".into()),
+                ("kv", "-1".into()),
+                ("tv", "-1".into()),
+                ("rv", "-1".into()),
+                ("yv", "-1".into()),
+                ("yt", "-1".into()),
+            ],
+        )
+        .await
+        .unwrap_or(serde_json::Value::Null);
 
         if !v1.is_null() {
-            let get_lrc = |key: &str| -> Option<String> {
-                v1.get(key)
-                    .and_then(|k| k.get("lyric"))
-                    .and_then(|l| l.as_str())
-                    .map(|s| s.to_string())
-                    .filter(|s| !s.is_empty())
-            };
-            let lrc = get_lrc("lrc");
-            let timed = get_lrc("yrc")
-                .or_else(|| get_lrc("qrc"))
-                .or_else(|| get_lrc("ttml"));
-            if let Some(lrc) = lrc {
-                return Ok((lrc, timed));
+            let raw = parse_v1(&v1);
+            if !raw.lrc.is_empty() {
+                return Ok(raw);
             }
+            // v1 可达但没有原文歌词：试老接口（逐字/翻译/纯音乐标志沿用 v1 的结果）
+            let legacy = self.fetch_lyric_legacy(&id_s).await;
+            let old = parse_legacy(&legacy);
+            if !old.lrc.is_empty() {
+                return Ok(LyricRaw { lrc: old.lrc, tlyric: old.tlyric, ..raw });
+            }
+            return Ok(raw);
         }
 
-        // 老接口兜底
-        let legacy: serde_json::Value =
-            get_json_with_retry(
-                self,
-                "https://music.163.com/api/song/lyric",
-                &[
-                    ("os", "pc".into()),
-                    ("id", id_s.clone()),
-                    ("lv", "-1".into()),
-                    ("kv", "-1".into()),
-                    ("tv", "-1".into()),
-                ],
-            )
-            .await
-            .unwrap_or(serde_json::Value::Null);
-
-        let lrc = legacy
-            .get("lrc")
-            .and_then(|k| k.get("lyric"))
-            .and_then(|l| l.as_str())
-            .unwrap_or("")
-            .to_string();
-        if lrc.is_empty() && v1.is_null() && legacy.is_null() {
+        let legacy = self.fetch_lyric_legacy(&id_s).await;
+        if legacy.is_null() {
             return Err("net: both lyric endpoints unreachable".into());
         }
-        Ok((lrc, None))
+        Ok(parse_legacy(&legacy))
+    }
+
+    /// 老接口兜底（只有原文与翻译，没有逐字）
+    async fn fetch_lyric_legacy(&self, id_s: &str) -> serde_json::Value {
+        get_json_with_retry(
+            self,
+            "https://music.163.com/api/song/lyric",
+            &[
+                ("os", "pc".into()),
+                ("id", id_s.to_string()),
+                ("lv", "-1".into()),
+                ("kv", "-1".into()),
+                ("tv", "-1".into()),
+            ],
+        )
+        .await
+        .unwrap_or(serde_json::Value::Null)
     }
 }
 
@@ -704,18 +757,22 @@ pub async fn fetch_lyrics_full(
         }
     };
 
-    // 2. 歌词缓存（歌词内容不变，永久有效）
+    // 2. 歌词缓存。歌词内容不变，同版本缓存永久有效；旧版本条目缺字段
+    //    （如没有翻译），视为过期，联网重取后覆盖
     let cache = lyric_cache_path(dir, song_id);
     if let Ok(s) = fs::read_to_string(&cache) {
         if let Ok(p) = serde_json::from_str::<LyricPayload>(&s) {
-            payload_mem_put(nk, p.clone());
-            return Ok(p);
+            if p.schema >= LYRIC_SCHEMA {
+                payload_mem_put(nk, p.clone());
+                return Ok(p);
+            }
+            crate::flog!("[netease] 歌词缓存 v{} 过期，重取 id={}", p.schema, song_id);
         }
     }
 
     // 3. 在线拉取
-    let (lrc, timed) = client.fetch_lyric(song_id).await?;
-    if lrc.trim().is_empty() && timed.is_none() {
+    let raw = client.fetch_lyric(song_id).await?;
+    if raw.lrc.trim().is_empty() && raw.timed.is_none() {
         return Err("nolyric: 这首歌没有歌词（可能是纯音乐）".into());
     }
     let cover_b64 = match &pic_url {
@@ -727,11 +784,15 @@ pub async fn fetch_lyrics_full(
         title: title.into(),
         artist: artist.into(),
         duration_ms: dur_cached,
-        lrc,
-        timed,
+        lrc: raw.lrc,
+        timed: raw.timed,
         cover_url: pic_url,
         cover_b64,
         source: "netease-public".into(),
+        tlyric: raw.tlyric,
+        ytlrc: raw.ytlrc,
+        pure_music: raw.pure_music,
+        schema: LYRIC_SCHEMA,
     };
     let _ = fs::create_dir_all(cache.parent().unwrap());
     if let Ok(s) = serde_json::to_string(&payload) {
@@ -941,10 +1002,17 @@ mod proxy_route_tests {
         let was_dead = env_loopback_proxy_dead();
         let client = NeteaseClient::new();
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        let (lrc, _timed) = rt
+        let raw = rt
             .block_on(client.fetch_lyric(2309212))
             .expect("lyric fetch should succeed via route fallback");
-        assert!(lrc.contains("A New Day Has Come"), "unexpected lyric: {lrc:.60}");
+        assert!(
+            raw.lrc.contains("A New Day Has Come"),
+            "unexpected lyric: {}",
+            &raw.lrc[..raw.lrc.len().min(60)]
+        );
+        // 这首歌有中文翻译与逐字歌词，两个字段都应被带回
+        assert!(raw.tlyric.contains("新的一天"), "tlyric 缺失");
+        assert!(raw.timed.as_deref().is_some_and(|t| t.contains("[3120,5910]")), "yrc 缺失");
         // 只有"代理确实失联"的前提下，才应记住直连偏好；代理正常时不应切直连
         assert_eq!(client.pref.prefer_direct(), was_dead, "直连偏好应与代理是否失联一致");
     }
@@ -957,5 +1025,84 @@ mod proxy_route_tests {
         for h in ["10.0.0.1", "proxy.example.com", "192.168.1.2", "0.0.0.0"] {
             assert!(!is_loopback_host(h), "{h} 不应判为回环");
         }
+    }
+}
+
+#[cfg(test)]
+mod lyric_parse_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_v1_fields() {
+        let v = json!({
+            "pureMusic": false,
+            "lrc": {"version": 1, "lyric": "[00:03.540]A New Day Has Come"},
+            "tlyric": {"version": 1, "lyric": "[00:03.540]新的一天已经来临"},
+            "romalrc": {"version": 0, "lyric": ""},
+            "yrc": {"version": 1, "lyric": "[3120,5910](3120,120,0)A (3240,1410,0)New"},
+            "ytlrc": {"version": 1, "lyric": "[00:03.120]新的一天已经来临"},
+            "yromalrc": {"version": 0, "lyric": ""}
+        });
+        let raw = parse_v1(&v);
+        assert_eq!(raw.lrc, "[00:03.540]A New Day Has Come");
+        assert_eq!(raw.tlyric, "[00:03.540]新的一天已经来临");
+        assert_eq!(raw.ytlrc, "[00:03.120]新的一天已经来临");
+        assert_eq!(
+            raw.timed.as_deref(),
+            Some("[3120,5910](3120,120,0)A (3240,1410,0)New")
+        );
+        assert_eq!(raw.pure_music, Some(false));
+    }
+
+    #[test]
+    fn pure_music_response() {
+        let v = json!({
+            "pureMusic": true,
+            "briefDesc": "x",
+            "lrc": {"version": 0, "lyric": "{\"t\":0,\"c\":[{\"tx\":\"作曲: \"}]}\n[00:05.00]纯音乐，请欣赏\n"},
+            "yrc": {"version": 0, "lyric": ""}
+        });
+        let raw = parse_v1(&v);
+        assert_eq!(raw.pure_music, Some(true));
+        assert!(raw.lrc.contains("纯音乐"));
+        assert_eq!(raw.timed, None);
+        assert_eq!(raw.tlyric, "");
+    }
+
+    /// 空串一律归一为 None/空，前端不必区分"缺失"与"空"
+    #[test]
+    fn empty_blocks_normalize() {
+        let v = json!({"lrc": {"lyric": "[00:01.00]a"}, "yrc": {"lyric": ""},
+                       "qrc": {"lyric": "[100,200](100,50,0)a"}, "tlyric": {"lyric": ""}});
+        let raw = parse_v1(&v);
+        assert_eq!(raw.timed.as_deref(), Some("[100,200](100,50,0)a"));
+        assert_eq!(raw.tlyric, "");
+        assert_eq!(raw.pure_music, None);
+    }
+
+    /// 字段类型异常（接口改版/风控页）不得 panic
+    #[test]
+    fn malformed_response_does_not_panic() {
+        let v = json!({"lrc": "oops", "tlyric": null, "pureMusic": "yes", "yrc": {"lyric": 42}});
+        let raw = parse_v1(&v);
+        assert_eq!(raw, LyricRaw::default());
+        assert_eq!(parse_legacy(&json!({"lrc": {"lyric": "[00:01.00]x"}})).lrc, "[00:01.00]x");
+        assert_eq!(parse_legacy(&serde_json::Value::Null), LyricRaw::default());
+    }
+
+    /// 旧版缓存文件（没有翻译等新字段）必须能读出来，且 schema=0 会被判过期
+    #[test]
+    fn old_cache_payload_deserializes() {
+        let old = json!({
+            "song_id": 1, "title": "t", "artist": "a", "duration_ms": null,
+            "lrc": "[00:01.00]x", "timed": null, "cover_url": null, "cover_b64": null,
+            "source": "netease-public"
+        });
+        let p: LyricPayload = serde_json::from_value(old).expect("old cache must parse");
+        assert_eq!(p.schema, 0);
+        assert!(p.schema < LYRIC_SCHEMA);
+        assert_eq!(p.tlyric, "");
+        assert_eq!(p.pure_music, None);
     }
 }

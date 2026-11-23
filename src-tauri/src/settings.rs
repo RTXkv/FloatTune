@@ -17,6 +17,8 @@ pub struct Settings {
     pub mode: String,
     /// 歌词样式: off | single | multi | scroll | karaoke
     pub lyric_style: String,
+    /// 歌词翻译: off | auto（非中文歌词显示中文翻译，英语除外）| always（有翻译就显示）
+    pub lyric_trans: String,
     /// 活跃时透明度 0.1-1.0
     pub active_opacity: f32,
     /// 鼠标离开后是否自动变淡
@@ -54,6 +56,7 @@ impl Default for Settings {
         Self {
             mode: "strip".into(),
             lyric_style: "single".into(),
+            lyric_trans: "auto".into(),
             active_opacity: 0.92,
             idle_dim: true,
             idle_opacity: 0.28,
@@ -137,7 +140,7 @@ fn backup_corrupted(path: &std::path::Path) {
 
 /// 数值/枚举合法性校验：手改或旧版本写入的垃圾值钳回安全区间。
 /// （字段名与默认值不动，只收窄取值范围，不改变配置格式）
-fn sanitize(s: &mut Settings) {
+pub fn sanitize(s: &mut Settings) {
     s.active_opacity = s.active_opacity.clamp(0.05, 1.0);
     s.idle_opacity = s.idle_opacity.clamp(0.0, 1.0);
     s.idle_seconds = s.idle_seconds.min(300);
@@ -149,6 +152,9 @@ fn sanitize(s: &mut Settings) {
         "off" | "single" | "multi" | "scroll" | "karaoke"
     ) {
         s.lyric_style = "single".into();
+    }
+    if !matches!(s.lyric_trans.as_str(), "off" | "auto" | "always") {
+        s.lyric_trans = "auto".into();
     }
     s.config_version = CONFIG_VERSION;
 }
@@ -166,6 +172,7 @@ mod tests {
         s.lyric_font_size = 500.0;
         s.hide_delay_secs = 9999;
         s.lyric_style = "hacker".into();
+        s.lyric_trans = "yolo".into();
         sanitize(&mut s);
         assert_eq!(s.active_opacity, 1.0);
         assert_eq!(s.idle_opacity, 0.0);
@@ -173,6 +180,7 @@ mod tests {
         assert_eq!(s.lyric_font_size, 60.0);
         assert_eq!(s.hide_delay_secs, 120);
         assert_eq!(s.lyric_style, "single");
+        assert_eq!(s.lyric_trans, "auto");
         assert_eq!(s.config_version, CONFIG_VERSION);
     }
 
