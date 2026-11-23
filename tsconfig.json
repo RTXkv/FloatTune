@@ -9,5 +9,7 @@
     "isolatedModules": true,
     "lib": ["ES2022", "DOM", "DOM.Iterable"]
   },
-  "include": ["src"]
+  "include": ["src"],
+  // 单测文件依赖 Node 内置模块，不参与类型检查（由 scripts/test-ts.mjs 用 esbuild 直接执行）
+  "exclude": ["src/**/*.test.ts"]
 }
