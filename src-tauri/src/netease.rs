@@ -4,22 +4,198 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::net::ToSocketAddrs;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+/// 路由偏好（代理失联的粘性记忆）。
+///
+/// 背景：HTTP 库优先采用环境变量代理（HTTP_PROXY/HTTPS_PROXY），Windows 系统代理
+/// 只在环境变量为空时才生效。而环境变量里常留着早已换端口的本地代理地址
+/// （例如 Clash 换了端口、或代理软件没开），此时系统代理/直连都正常，
+/// 所有歌词请求却会被拒。因此每条请求都有两条路由：
+///   `http`   = 默认路由（环境变量代理 → 系统代理）
+///   `direct` = 直连（网易是国内服务，直连始终可用）
+/// 优先路由**连接失败**（不是业务失败）时换另一条重试一次；兜底成功就把偏好
+/// 粘到该路由，10 分钟后重新探测，代理恢复后自动切回。
+#[derive(Default)]
+struct RoutePref {
+    prefer_direct: std::sync::atomic::AtomicBool,
+    /// 当前偏好的有效截止时刻（Unix 毫秒）；0 = 尚未探测
+    until_ms: std::sync::atomic::AtomicU64,
+    probing: std::sync::atomic::AtomicBool,
+}
+
+/// 偏好有效期：到期后在后台线程重新探测环境变量代理是否恢复
+const ROUTE_PREF_TTL_MS: u64 = 10 * 60 * 1000;
+/// 本地代理端口的探测超时（Windows 上回环端口拒绝连接要 ~2s 才返回，必须设短超时）
+const PROXY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+impl RoutePref {
+    fn load(&self) -> bool {
+        self.prefer_direct.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn set(&self, direct: bool, now_ms: u64) {
+        self.prefer_direct.store(direct, std::sync::atomic::Ordering::Relaxed);
+        self.until_ms.store(now_ms + ROUTE_PREF_TTL_MS, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 当前应优先直连吗。偏好过期时在后台线程重新探测（探测期间沿用旧偏好，
+    /// 不阻塞请求线程，也不会重复起线程）
+    fn prefer_direct(self: &std::sync::Arc<Self>) -> bool {
+        let now = unix_ms();
+        if now >= self.until_ms.load(std::sync::atomic::Ordering::Relaxed)
+            && !self.probing.swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            let pref = self.clone();
+            std::thread::spawn(move || {
+                let dead = env_loopback_proxy_dead();
+                pref.set(dead, unix_ms());
+                pref.probing.store(false, std::sync::atomic::Ordering::Release);
+                if dead {
+                    crate::flog!("[netease] 环境变量里的本地代理不可达，优先直连（10 分钟后重探）");
+                }
+            });
+        }
+        self.load()
+    }
+}
+
+/// 解析代理地址为 (host, port)。支持 `http://127.0.0.1:7897`、
+/// `http://user:pw@10.0.0.1:3128`、`socks5://localhost:1080`、`127.0.0.1:8080`
+/// （纯函数，可测试）
+fn parse_proxy_host_port(raw: &str) -> Option<(String, u16)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let with_scheme = if s.contains("://") { s.to_string() } else { format!("http://{s}") };
+    let url = reqwest::Url::parse(&with_scheme).ok()?;
+    let host = url.host_str()?.to_string();
+    let port = url.port_or_known_default()?;
+    Some((host, port))
+}
+
+/// 是否回环地址（只有本地代理才做主动探测；远端代理延迟高，探测会误判，
+/// 一律交给请求期的连接失败回退）
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host.trim_matches(['[', ']']) == "::1"
+        || host.parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+}
+
+/// 环境变量里的本地代理是否失联。true = 至少有一个回环代理端口连不上
+fn env_loopback_proxy_dead() -> bool {
+    loopback_proxy_dead(
+        [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ]
+        .into_iter()
+        .filter_map(|k| std::env::var(k).ok()),
+    )
+}
+
+/// 给定一组代理地址，判断其中的回环代理是否至少有一个连不上。
+/// 远端代理与无法解析的地址一律忽略（视为可用，交给请求期回退）。
+fn loopback_proxy_dead<I: IntoIterator<Item = String>>(proxies: I) -> bool {
+    let mut dead = false;
+    for v in proxies {
+        let Some((host, port)) = parse_proxy_host_port(&v) else { continue };
+        if !is_loopback_host(&host) {
+            continue;
+        }
+        let Ok(addrs) = format!("{host}:{port}").to_socket_addrs() else { continue };
+        let addrs: Vec<std::net::SocketAddr> = addrs.collect();
+        if addrs.is_empty() {
+            continue;
+        }
+        let alive = addrs
+            .iter()
+            .any(|a| std::net::TcpStream::connect_timeout(a, PROXY_PROBE_TIMEOUT).is_ok());
+        if !alive {
+            dead = true;
+        }
+    }
+    dead
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 #[derive(Clone)]
 pub struct NeteaseClient {
+    /// 默认路由：环境变量代理 → Windows 系统代理
     http: reqwest::Client,
+    /// 直连路由（代理失联时的兜底）
+    direct: reqwest::Client,
+    pref: Arc<RoutePref>,
 }
 
 impl NeteaseClient {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36")
-            .timeout(std::time::Duration::from_secs(8))
-            .build()
-            .expect("reqwest client");
-        Self { http }
+        let build = |direct: bool| {
+            let mut b = reqwest::Client::builder()
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36")
+                // 连接阶段单独限时：代理端口失联/被黑洞时 4s 内失败并触发路由回退，
+                // 不占满整体 8s 超时
+                .connect_timeout(std::time::Duration::from_secs(4))
+                .timeout(std::time::Duration::from_secs(8));
+            if direct {
+                b = b.no_proxy();
+            }
+            b.build().expect("reqwest client")
+        };
+        Self {
+            http: build(false),
+            direct: build(true),
+            pref: Arc::new(RoutePref::default()),
+        }
+    }
+}
+
+/// 双路由执行：优先路由**连接失败**时换另一条路由重试一次。
+/// 只有连接层失败（代理失联、超时）才回退——接口返回的业务错误不算，
+/// 避免把限流/下架等情况误判成网络问题。兜底成功则把偏好粘到该路由。
+async fn via_route<'a, T, F, Fut>(
+    client: &'a NeteaseClient,
+    mut send: F,
+) -> Result<T, reqwest::Error>
+where
+    F: FnMut(&'a reqwest::Client) -> Fut,
+    Fut: std::future::Future<Output = Result<T, reqwest::Error>>,
+{
+    let direct_first = client.pref.prefer_direct();
+    let (first, second): (&reqwest::Client, &reqwest::Client) =
+        if direct_first { (&client.direct, &client.http) } else { (&client.http, &client.direct) };
+    match send(first).await {
+        Ok(v) => Ok(v),
+        Err(e) if e.is_connect() => match send(second).await {
+            Ok(v) => {
+                let second_is_direct = std::ptr::eq(second, &client.direct);
+                client.pref.set(second_is_direct, unix_ms());
+                crate::flog!(
+                    "[netease] 路由回退：{} 连接失败（{}），改走 {} 成功",
+                    if direct_first { "直连" } else { "代理" },
+                    e.without_url(),
+                    if second_is_direct { "直连" } else { "代理" }
+                );
+                Ok(v)
+            }
+            Err(e2) => Err(e2),
+        },
+        Err(e) => Err(e),
     }
 }
 
@@ -216,7 +392,7 @@ impl NeteaseClient {
     ) -> Result<(u64, Option<u64>, Option<String>, i32), ResolveFail> {
         let query = format!("{title} {artist}");
         let resp: SearchResp = get_json_with_retry(
-            &self.http,
+            self,
             "https://music.163.com/api/search/get",
             &[
                 ("s", query),
@@ -232,7 +408,6 @@ impl NeteaseClient {
         if songs.is_empty() {
             return Err(ResolveFail::NoResult);
         }
-        let _nt = norm(title);
         // 查询歌手按集合切分（、/,/／），用于候选歌手的精确匹配
         let artist_tokens: Vec<String> = artist
             .split(['/', '、', ',', '，', '＆', '&'])
@@ -290,7 +465,7 @@ impl NeteaseClient {
         let id_s = id.to_string();
         let v1: serde_json::Value =
             get_json_with_retry(
-                &self.http,
+                self,
                 "https://music.163.com/api/song/lyric/v1",
                 &[
                     ("os", "pc".into()),
@@ -326,7 +501,7 @@ impl NeteaseClient {
         // 老接口兜底
         let legacy: serde_json::Value =
             get_json_with_retry(
-                &self.http,
+                self,
                 "https://music.163.com/api/song/lyric",
                 &[
                     ("os", "pc".into()),
@@ -376,22 +551,25 @@ pub struct TrackKey {
 }
 
 /// 单次 GET-JSON，失败自动重试一次（网络抖动；500ms 退避）
+/// 单次 GET-JSON（内部带路由回退），失败自动整体重试一次（网络抖动；500ms 退避）
 async fn get_json_with_retry<T: serde::de::DeserializeOwned>(
-    http: &reqwest::Client,
+    client: &NeteaseClient,
     url: &str,
     query: &[(&str, String)],
 ) -> Option<T> {
     for attempt in 0..2u32 {
-        let r = http
-            .get(url)
-            .query(query)
-            .header("Referer", "https://music.163.com")
-            .send()
-            .await;
-        if let Ok(resp) = r {
-            if let Ok(v) = resp.json::<T>().await {
-                return Some(v);
-            }
+        let r: Result<T, reqwest::Error> = via_route(client, |http| async move {
+            http.get(url)
+                .query(query)
+                .header("Referer", "https://music.163.com")
+                .send()
+                .await?
+                .json::<T>()
+                .await
+        })
+        .await;
+        if r.is_ok() {
+            return r.ok();
         }
         if attempt == 0 {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -403,8 +581,9 @@ async fn get_json_with_retry<T: serde::de::DeserializeOwned>(
 impl NeteaseClient {
     /// 下载封面图为 data URL
     async fn fetch_cover_image(&self, url: &str) -> Option<String> {
-        let resp = self.http.get(url).send().await.ok()?;
-        let bytes = resp.bytes().await.ok()?;
+        let bytes = via_route(self, |http| async move { http.get(url).send().await?.bytes().await })
+            .await
+            .ok()?;
         if bytes.is_empty() || bytes.len() > 1_500_000 {
             return None;
         }
@@ -692,5 +871,91 @@ mod payload_key_tests {
             payload_key(Some(100), "晴天", "周杰伦"),
             payload_key(Some(100), "晴 天（Live）", "周杰伦")
         );
+    }
+}
+
+#[cfg(test)]
+mod proxy_route_tests {
+    use super::*;
+
+    #[test]
+    fn parses_common_proxy_forms() {
+        assert_eq!(
+            parse_proxy_host_port("http://127.0.0.1:7897"),
+            Some(("127.0.0.1".into(), 7897))
+        );
+        // 带账号密码
+        assert_eq!(
+            parse_proxy_host_port("http://user:pw@10.0.0.1:3128"),
+            Some(("10.0.0.1".into(), 3128))
+        );
+        // 省略 scheme
+        assert_eq!(
+            parse_proxy_host_port("127.0.0.1:8080"),
+            Some(("127.0.0.1".into(), 8080))
+        );
+        // socks5 + 主机名
+        assert_eq!(
+            parse_proxy_host_port("socks5://localhost:1080"),
+            Some(("localhost".into(), 1080))
+        );
+        // 省略端口 → 用 scheme 默认端口
+        assert_eq!(
+            parse_proxy_host_port("https://proxy.example.com/"),
+            Some(("proxy.example.com".into(), 443))
+        );
+    }
+
+    #[test]
+    fn rejects_unparseable_proxy() {
+        assert_eq!(parse_proxy_host_port(""), None);
+        assert_eq!(parse_proxy_host_port("   "), None);
+        assert_eq!(parse_proxy_host_port("http://"), None);
+    }
+
+    /// 真实探测：起一个本地监听端口（应判可用），再指向一个必然没人监听的端口
+    /// （应判失联）。不读写进程环境变量，不影响其他测试
+    #[test]
+    fn probes_live_and_dead_loopback_ports() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let live = listener.local_addr().unwrap().to_string();
+        // 找一个确定空闲的端口后立刻释放它，作为"失联代理"地址
+        let dead_addr = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            l.local_addr().unwrap().port()
+        };
+        assert!(!loopback_proxy_dead([format!("http://{live}")]));
+        assert!(loopback_proxy_dead([format!("http://127.0.0.1:{dead_addr}")]));
+        // 远端代理不探测 → 不判失联
+        assert!(!loopback_proxy_dead(["http://10.255.255.1:9999".to_string()]));
+        // 垃圾值忽略
+        assert!(!loopback_proxy_dead(["".to_string(), "http://".to_string()]));
+    }
+
+    /// 真实网络端到端：在本机"环境变量代理已失效"的条件下仍能取到歌词。
+    /// 依赖网络与运行环境，默认忽略；手动运行：
+    ///   HTTPS_PROXY=http://127.0.0.1:1 HTTP_PROXY=http://127.0.0.1:1     ///     cargo test e2e_lyric_with_dead_env_proxy -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn e2e_lyric_with_dead_env_proxy() {
+        let was_dead = env_loopback_proxy_dead();
+        let client = NeteaseClient::new();
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let (lrc, _timed) = rt
+            .block_on(client.fetch_lyric(2309212))
+            .expect("lyric fetch should succeed via route fallback");
+        assert!(lrc.contains("A New Day Has Come"), "unexpected lyric: {lrc:.60}");
+        // 只有"代理确实失联"的前提下，才应记住直连偏好；代理正常时不应切直连
+        assert_eq!(client.pref.prefer_direct(), was_dead, "直连偏好应与代理是否失联一致");
+    }
+
+    #[test]
+    fn loopback_detection() {
+        for h in ["127.0.0.1", "localhost", "LOCALHOST", "::1", "[::1]", "127.5.6.7"] {
+            assert!(is_loopback_host(h), "{h} 应判为回环");
+        }
+        for h in ["10.0.0.1", "proxy.example.com", "192.168.1.2", "0.0.0.0"] {
+            assert!(!is_loopback_host(h), "{h} 不应判为回环");
+        }
     }
 }
