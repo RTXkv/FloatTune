@@ -21,7 +21,7 @@ use tauri::{Emitter, Manager};
 // 打包版直接启动时 stderr 无处可去，文件是唯一可回溯的诊断通道。
 // 超过 1MB 轮转为 floatune.log.1，最多保留一代。
 
-const LOG_MAX_BYTES: u64 = 1_000_000;
+const LOG_MAX_BYTES: u64 = 2_000_000;
 /// 每 N 条日志做一次轮转检查（启动时 + 写入期均覆盖；逐条 stat 的开销
 /// 省掉，高频心跳下 I/O 仍是纯 append）
 const LOG_CHECK_EVERY: u32 = 200;
@@ -335,12 +335,90 @@ fn quit_app(app: tauri::AppHandle) {
 
 // ---------- 启动 ----------
 
+/// 单实例保护。
+///
+/// 开机自启动之后再手动点一次图标，会出现第二个实例：两个浮窗叠在一起、两个
+/// 托盘图标，两边还会互相覆盖配置文件。用命名互斥体保证只有一个实例；后来者
+/// 只负责"通知已有实例打开设置窗口"然后退出（再点图标 = 唤出设置，符合直觉）。
+///
+/// `Local\` 前缀 = 同一登录会话内唯一（不同用户会话各自可以有一个实例）。
+enum Instance {
+    Primary(windows::Win32::Foundation::HANDLE),
+    Secondary,
+}
+
+// w! 宏只接受字符串字面量，名字用宏展开，三处调用共用一份
+macro_rules! mutex_name {
+    () => {
+        w!("Local\\FloatTune.SingleInstance.3f9a61c2")
+    };
+}
+macro_rules! event_name {
+    () => {
+        w!("Local\\FloatTune.ShowSettings.3f9a61c2")
+    };
+}
+
+fn acquire_single_instance() -> Instance {
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+    use windows::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, OpenEventW, SetEvent, EVENT_MODIFY_STATE,
+    };
+    use windows::core::w;
+    unsafe {
+        // 句柄没有 Drop：离开作用域也不会关闭，正是需要的（活到进程结束）
+        let _mutex: HANDLE = CreateMutexW(None, true, mutex_name!()).expect("CreateMutexW");
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            // 已有实例：拉起它的"打开设置"事件后退出
+            if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, event_name!()) {
+                let _ = SetEvent(ev);
+            }
+            return Instance::Secondary;
+        }
+        // 手动复位事件：唤醒后由主实例自行复位
+        let event = CreateEventW(None, true, false, event_name!()).expect("CreateEventW");
+        Instance::Primary(event)
+    }
+}
+
+/// 主实例：等待"后来者"的唤醒事件，打开设置窗口
+/// （事件句柄按地址传入：HANDLE 含裸指针，不满足 Send/Sync，进不了 setup 闭包）
+fn spawn_show_settings_listener(app: tauri::AppHandle, event_addr: isize) {
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{ResetEvent, WaitForSingleObject, INFINITE};
+    std::thread::Builder::new()
+        .name("show-settings-listener".into())
+        .spawn(move || {
+            let event = HANDLE(event_addr as *mut _);
+            loop {
+                let r = unsafe { WaitForSingleObject(event, INFINITE) };
+                if r != WAIT_OBJECT_0 {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    continue;
+                }
+                unsafe {
+                    let _ = ResetEvent(event);
+                }
+                crate::flog!("[app] 另一个实例启动，打开设置窗口");
+                show_settings_window(app.clone());
+            }
+        })
+        .ok();
+}
+
 /// 数据目录（panic hook 用，避免依赖 AppState）
 fn dirs_data_dir() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("com.floatune.app"))
 }
 
 pub fn run() {
+    // 单实例：后来者通知主实例后立即退出（必须在创建任何窗口之前）。
+    // 事件句柄以地址形式带进 setup（HANDLE 本身不满足 Send/Sync）
+    let instance_event: Option<isize> = match acquire_single_instance() {
+        Instance::Primary(event) => Some(event.0 as isize),
+        Instance::Secondary => std::process::exit(0),
+    };
+
     // panic 落盘：stderr 可能连不到终端（直接启动的 exe），独立文件保证有证据
     std::panic::set_hook(Box::new(|info| {
         let msg = format!(
@@ -377,7 +455,7 @@ pub fn run() {
             drag::begin_drag,
             update_strip_regions,
         ])
-        .setup(|app| {
+        .setup(move |app| {
             let handle = app.handle().clone();
             let dir = handle.path().app_data_dir()?;
             let _ = fs::create_dir_all(&dir);
@@ -385,6 +463,11 @@ pub fn run() {
             // 旧版遗留的形态名（如 taskbar）统一回落到极简浮窗
             if !modes::MODES.contains(&settings.mode.as_str()) {
                 settings.mode = "strip".to_string();
+            }
+
+            // 后来者的"打开设置"通知
+            if let Some(event_addr) = instance_event {
+                spawn_show_settings_listener(handle.clone(), event_addr);
             }
 
             // SMTC 监听线程（RequestAsync 不依赖窗口句柄）
