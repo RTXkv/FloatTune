@@ -15,3 +15,7 @@ thirdparty/*
 !thirdparty/dump_server.py
 # 内部开发笔记
 MORNING_REPORT.md
+
+# 界面验证页用的真实歌词数据（含完整歌词，不入库）
+harness/.data/
+harness/shots/

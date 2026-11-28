@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>harness</title>
+    <style>
+      body {
+        margin: 4px;
+        background: #5a6472;
+      }
+      iframe {
+        display: block;
+        border: 0;
+        transform-origin: 0 0;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app"></div>
+    <pre id="harness-log" hidden></pre>
+    <script type="module">
+      // 界面验证页：用 Tauri 官方 mock 接口把真实的界面代码（src/main.ts 及其子模块）
+      // 跑在普通浏览器里，供无头浏览器截图。不进生产构建（只有 index.html 是入口）。
+      //
+      //   /harness/index.html?win=card|strip|settings&song=ja|de|en&style=karaoke|single|multi|scroll
+      //                    [&pos=28000&paused=1&trans=off|auto|always&font=16&w=250&h=236&scale=2&noanim=1&switch=karaoke&track2=de&probe=1]
+      //
+      // 结构：顶层页面只负责摆一个固定尺寸的 iframe（真实窗口的视口大小），应用跑在
+      // iframe 里。直接把浏览器窗口设成窗口大小不行——浏览器有约 500px 的最小窗口宽度。
+      // 数据来自 harness/fetch.mjs 预先取好的真实歌词（harness/.data/，不入库）。
+      import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+
+      const q = new URLSearchParams(location.search);
+      const win = q.get("win") || "card";
+
+      if (window.top === window) {
+        // ---------- 顶层：摆放 iframe ----------
+        const DEFAULT_SIZE = { card: [250, 236], strip: [620, 56], settings: [440, 640] };
+        const [w, h] = DEFAULT_SIZE[win] ?? [250, 236];
+        const scale = Number(q.get("scale") || (win === "settings" ? 1 : 2));
+        const f = document.createElement("iframe");
+        f.width = String(Number(q.get("w") || w));
+        f.height = String(Number(q.get("h") || h));
+        f.style.transform = `scale(${scale})`;
+        f.src = location.pathname + location.search;
+        document.getElementById("app").replaceWith(f);
+      } else {
+        // ---------- iframe 内：mock 接口 + 真实的界面代码 ----------
+        const load = async (key) => (await fetch(`/harness/.data/${key}.txt`)).json();
+        const data = await load(q.get("song") || "ja");
+        // 当前歌曲（track2 参数会在运行中途换歌）
+        let cur = data;
+        const block = (k) => cur.lyric?.[k]?.lyric || "";
+        const lrc = block("lrc");
+        const yrc = block("yrc");
+
+        // 默认进度：第 4 句开始后 0.8 秒（该句大约点亮到一半）
+        const starts = yrc
+          ? [...yrc.matchAll(/^\[(\d+),/gm)].map((m) => +m[1])
+          : [...lrc.matchAll(/^\[(\d+):(\d+)\.(\d+)\]/gm)].map(
+              (m) => (+m[1] * 60 + +m[2]) * 1000 + +m[3].padEnd(3, "0")
+            );
+        const pos = Number(q.get("pos") || (starts[3] ?? 0) + 800);
+
+        const settings = {
+          mode: win === "strip" ? "strip" : "card",
+          lyric_style: q.get("style") || "karaoke",
+          lyric_trans: q.get("trans") || "auto",
+          active_opacity: 1,
+          idle_dim: false,
+          idle_opacity: 0.28,
+          idle_seconds: 6,
+          clickthrough_lock: false,
+          hide_fullscreen: false,
+          show_only_playing: true,
+          hide_delay_secs: 2,
+          show_cover: true,
+          show_progress: true,
+          autostart: false,
+          lyric_font_size: Number(q.get("font") || 16),
+          positions: {},
+          ui_scale: 1,
+          config_version: 2,
+        };
+        const track = {
+          title: cur.name,
+          artist: cur.artist,
+          album: "",
+          cover_b64: null,
+          status: q.get("paused") ? "paused" : "playing",
+          timeline_valid: true,
+          position_ms: pos,
+          duration_ms: cur.dur,
+          source: "cloudmusic",
+          song_id: cur.id,
+          track_generation: 1,
+        };
+
+        const listeners = [];
+        const log = document.getElementById("harness-log");
+        mockWindows(win, ["strip", "card", "settings"].filter((x) => x !== win));
+        mockIPC(async (cmd, args) => {
+          if (cmd === "plugin:event|listen") {
+            listeners.push(args);
+            return listeners.length;
+          }
+          if (cmd === "get_settings") return settings;
+          if (cmd === "get_state") return track;
+          if (cmd === "debug_log") {
+            log.textContent += args.msg + "\n";
+            // 界面代码把运行时错误写进日志；验证页把它提到标题，便于外部检查
+            if (/jserr|listener error/.test(args.msg)) document.title = "ERR " + args.msg;
+            return null;
+          }
+          if (cmd === "fetch_lyrics") {
+            await new Promise((r) => setTimeout(r, 60));
+            return {
+              song_id: cur.id,
+              title: cur.name,
+              artist: cur.artist,
+              duration_ms: cur.dur,
+              // 每次按"当前歌曲"取：track2 切歌后不能沿用启动时算好的常量
+              lrc: block("lrc"),
+              timed: block("yrc") || null,
+              cover_url: null,
+              cover_b64: null,
+              source: "harness",
+              tlyric: block("tlyric"),
+              ytlrc: block("ytlrc"),
+              pure_music: data.lyric?.pureMusic ?? null,
+              schema: 1,
+            };
+          }
+          return null;
+        });
+
+        // 进度：界面时钟以 pos 为起点自走；这里每 250ms 推一次真实时间线，与运行时一致
+        const t0 = performance.now();
+        setInterval(() => {
+          const payload = [pos + performance.now() - t0, cur.dur];
+          for (const l of listeners) {
+            if (l.event === "smtc:timeline") {
+              window.__TAURI_INTERNALS__.runCallback(l.handler, { event: l.event, payload, id: 0 });
+            }
+          }
+        }, 250);
+
+        const emit = (event, payload) => {
+          for (const l of listeners) {
+            if (l.event === event) {
+              window.__TAURI_INTERNALS__.runCallback(l.handler, { event, payload, id: 0 });
+            }
+          }
+        };
+
+        // 运行中途的状态变化（2.5 秒后），验证界面对"切歌 / 切换歌词样式"的反应：
+        //   track2=<song>  切到另一首歌       switch=<style>  切换歌词样式
+        setTimeout(async () => {
+          if (q.get("track2")) {
+            cur = await load(q.get("track2"));
+            Object.assign(track, {
+              title: cur.name,
+              artist: cur.artist,
+              song_id: cur.id,
+              duration_ms: cur.dur,
+              track_generation: track.track_generation + 1,
+            });
+            emit("smtc:track", { ...track });
+          }
+          if (q.get("switch")) {
+            settings.lyric_style = q.get("switch");
+            emit("settings", { ...settings });
+          }
+        }, 2500);
+
+        // noanim=1：关掉所有动画/过渡，截图不会抓到入场动画中途
+        if (q.get("noanim")) {
+          const st = document.createElement("style");
+          st.textContent = "*,*::before,*::after{animation:none !important;transition:none !important}";
+          document.head.appendChild(st);
+        }
+
+        await import("/src/main.ts");
+
+        // probe=1：把歌词容器与译文副行的尺寸写进标题（无头浏览器 --dump-dom 可读），
+        // 用来核对"放不下就隐藏译文"这类布局判断
+        if (q.get("probe")) {
+          setTimeout(() => {
+            const box = document.querySelector(".lyric, .card-lyric");
+            const sub = document.querySelector(".lyric-trans, .line.trans");
+            // 写到顶层页面上：无头浏览器只能截到/输出顶层页面，这里直接把数值画出来再截图
+            window.top.document.body.insertAdjacentHTML(
+              "beforeend",
+              '<pre id="probe-out" style="margin-top:24px;font:13px Consolas,monospace;color:#fff;white-space:pre-wrap"></pre>'
+            );
+            window.top.document.getElementById("probe-out").textContent =
+              "PROBE " +
+              JSON.stringify({
+                boxScrollH: box?.scrollHeight,
+                boxClientH: box?.clientHeight,
+                children: [...(box?.children ?? [])].map(
+                  (c) => `${c.className}[h${c.offsetHeight},top${Math.round(c.getBoundingClientRect().top)}]`
+                ),
+                sub: sub ? { text: sub.textContent, visibility: sub.style.visibility } : null,
+                log: log.textContent.split("\n").filter((l) => /jserr|listener error|lyrok/.test(l)),
+              });
+          }, 4000);
+        }
+      }
+    </script>
+  </body>
+</html>
