@@ -33,7 +33,7 @@
   align-items: center;
   gap: 6px;
   padding: 0 10px 0 9px;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.2);
+  /* 不加外阴影：面板紧贴窗口边缘，阴影会被窗口边界硬切成一圈方框 */
 }
 
 /* 封面 */

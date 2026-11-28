@@ -6,9 +6,8 @@
 
 html,
 body {
-  /* WebView2 157 透明合成：页面根完全透明（alpha=0）时整窗会被合成为
-     不透明灰底——极低不透明度（0.02）是保住透明合成的关键，视觉无感 */
-  background: rgba(0, 0, 0, 0.02);
+  /* 必须完全透明：根背景铺满整个窗口矩形，圆角面板外面会跟着露出一圈方框 */
+  background: transparent;
   overflow: hidden;
 }
 
