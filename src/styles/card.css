@@ -239,10 +239,6 @@ body.paused .lyr-anim {
   top: calc(50% - 15px);
 }
 
-.card-ctrl .spacer {
-  flex: 1;
-}
-
 .cbtn {
   width: 32px;
   height: 32px;
@@ -313,42 +309,6 @@ body.paused .lyr-anim {
   width: 16px;
   height: 16px;
   cursor: nwse-resize;
-}
-
-/* 音量弹出条（复用控件） */
-.vol-pop {
-  position: fixed;
-  z-index: 99;
-  display: none;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 12px;
-  border-radius: 12px;
-  background: rgba(12, 12, 18, 0.92);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
-}
-
-.vol-pop.open {
-  display: flex;
-}
-
-.vol-label {
-  font-size: 11px;
-  color: rgba(255, 255, 255, 0.6);
-  white-space: nowrap;
-}
-
-.vol-slider {
-  width: 110px;
-  accent-color: #7c6cff;
-}
-
-.vol-value {
-  font-size: 11px;
-  color: #fff;
-  width: 34px;
-  text-align: right;
 }
 
 /* 滚动歌词：单行横条，跟字/按句时长滚动 */

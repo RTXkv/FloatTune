@@ -221,10 +221,6 @@ body.paused .lyr-anim {
   flex-shrink: 0;
 }
 
-.sp {
-  flex: 1;
-}
-
 .cbtn {
   width: 30px;
   height: 30px;
