@@ -13,6 +13,11 @@
 //!   音频会话 Active         → playing（立即显示）
 //!   音频会话 Inactive       → paused（立即隐藏），
 //!     但若窗口标题刚在 2.5s 内变化（切歌间隙的静音），维持 playing 直到新歌出声。
+//!
+//! 电平看门狗（volume.rs 的峰值电平，不依赖插件）：InfLink 的状态推送在网易云长时间运行后
+//! 会失效（raw 滞后 7–11s，2026-11-28 实测），此时以声音为准纠正——raw 说在放但已持续
+//! 静音 ~3s → paused（网易云暂停有 ~1.2s 淡出，阈值不能更短）；raw 说暂停但持续出声 → playing。
+//! InfLink 正常时 raw 先翻转，看门狗不会介入。
 
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -75,6 +80,18 @@ const SAMPLE_STALE_MS: u128 = 600;
 /// InfLink 推送停滞判死阈值：播放中（会话 Active）timeline 连续无推进的 tick 数
 /// （40 × 120ms ≈ 4.8s）。网易云 SMTC 的 timeline 有残留值，只看 dur>0 会误判在位。
 const INFLINK_STALE_TICKS: u32 = 40;
+/// 电平看门狗：SMTC 状态说在放、却持续静音达到此时长才判暂停。网易云的暂停带 ~1.2s 淡出，
+/// 播放卡顿也会静音 0.5–3s，所以阈值不能更短
+const WATCH_SILENCE_MS: u64 = 3000;
+/// 电平看门狗：SMTC 状态说暂停、却持续出声达到此时长才判播放
+const WATCH_SOUND_MS: u64 = 480;
+/// 切歌后这段时间内（且此前在播放）静音不判暂停：给新歌加载留时间，避免浮窗闪隐闪现
+const ONSET_WAIT_MS: u64 = 8000;
+
+/// 毫秒 → 拍数（向上取整，至少 1）
+fn ticks_of(ms: u64) -> u32 {
+    ms.div_ceil(TICK_MS).max(1) as u32
+}
 
 /// SMTC 采样快照（独立线程写入，决策循环读取）
 #[derive(Clone)]
@@ -340,6 +357,63 @@ fn execute_batch(
     }
 }
 
+/// 滞回计数：连续出声 / 连续静音的拍数（电平看门狗用）
+#[derive(Default)]
+struct Hysteresis {
+    sound: u32,
+    silent: u32,
+}
+
+impl Hysteresis {
+    fn update(&mut self, sounding: bool) {
+        if sounding {
+            self.sound = self.sound.saturating_add(1);
+            self.silent = 0;
+        } else {
+            self.silent = self.silent.saturating_add(1);
+            self.sound = 0;
+        }
+    }
+}
+
+/// 电平看门狗：只在 SMTC 状态与声音**矛盾**时介入，返回纠正后的状态；
+/// 否则返回 None（沿用原判定）。InfLink 正常时状态先于声音翻转，这里不会触发。
+///
+/// `hold` = 切歌间隙 / 等新歌出声期间，此时的静音不算暂停。
+fn watchdog_status(
+    w: &mut Hysteresis,
+    sounding: Option<bool>,
+    raw: Option<&str>,
+    hold: bool,
+) -> Option<&'static str> {
+    match (sounding, raw) {
+        // 状态说在放，却一直没有声音：InfLink 的推送失效了，以声音为准
+        (Some(false), Some("playing")) => {
+            w.update(false);
+            if !hold && w.silent >= ticks_of(WATCH_SILENCE_MS) {
+                Some("paused")
+            } else {
+                None
+            }
+        }
+        // 状态说暂停，却一直在出声：同理
+        (Some(true), Some("paused") | Some("stopped")) => {
+            w.update(true);
+            if w.sound >= ticks_of(WATCH_SOUND_MS) {
+                Some("playing")
+            } else {
+                None
+            }
+        }
+        // 状态与声音一致，或电平不可用（没有会话 / 被静音）：不介入
+        _ => {
+            w.sound = 0;
+            w.silent = 0;
+            None
+        }
+    }
+}
+
 fn watch(app: tauri::AppHandle, snapshot: Arc<Mutex<TrackSnapshot>>) {
     let _com = CoInitGuard::new();
     let start = Instant::now();
@@ -362,9 +436,18 @@ fn watch(app: tauri::AppHandle, snapshot: Arc<Mutex<TrackSnapshot>>) {
 
     let cover_busy = Arc::new(AtomicBool::new(false));
 
+    // 电平看门狗的采样线程（见 volume.rs）。等它给出第一个读数（最多 300ms）
+    crate::volume::start_peak_sampler();
+    let peak = crate::volume::peak_monitor();
+    let wait_start = Instant::now();
+    while peak.is_sounding().is_none() && wait_start.elapsed() < Duration::from_millis(300) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
     let mut last_title_key: Option<(String, String)> = None;
     let mut last_status = String::new();
     let mut inflink = false;
+    let mut watch = Hysteresis::default();
     let mut last_tl_pos: u64 = 0;
     let mut stale_ticks: u32 = 0;
     let mut title_changed_at = Instant::now() - Duration::from_secs(60);
@@ -375,6 +458,7 @@ fn watch(app: tauri::AppHandle, snapshot: Arc<Mutex<TrackSnapshot>>) {
         // （控制指令由 command-worker 串行消费，与决策循环隔离）
         let raw_title = crate::win32::netease_window_title();
         let inactive = crate::volume::cloudmusic_session_inactive();
+        let sounding = peak.take_sounding();
         let (smtc_raw, tl_now) = {
             let s = sample
                 .lock()
@@ -401,7 +485,7 @@ fn watch(app: tauri::AppHandle, snapshot: Arc<Mutex<TrackSnapshot>>) {
         // 3. 状态判定（自适应）：
         //    - InfLink 在位（timeline 有效）：raw 即时可信，直接采用
         //    - 原生网易云：raw 延迟 ~11s，用媒体会话（~1.2s 翻转）
-        let effective: String = if raw_title.is_none() {
+        let base: String = if raw_title.is_none() {
             "closed".to_string()
         } else if inflink {
             match smtc_raw.as_deref() {
@@ -443,12 +527,32 @@ fn watch(app: tauri::AppHandle, snapshot: Arc<Mutex<TrackSnapshot>>) {
             }
         };
 
+        // 3.5 电平看门狗：SMTC 状态与声音矛盾时以声音为准（见 watchdog_status）。
+        //     播放中切歌后的加载期（还没出声）不算暂停
+        let hold = (title_changed_at.elapsed().as_millis() as u64) < ONSET_WAIT_MS
+            && last_status == "playing";
+        let by_watchdog = watchdog_status(&mut watch, sounding, smtc_raw.as_deref(), hold);
+        let (effective, lag_ms) = match by_watchdog {
+            Some(s) => {
+                // 看门狗确认的暂停把变化时刻锚定到声音刚停的那一刻，隐藏延迟仍等于用户设定值
+                let lag = if s == "paused" {
+                    watch.silent as u64 * TICK_MS
+                } else {
+                    0
+                };
+                (s.to_string(), lag)
+            }
+            None => (base, 0),
+        };
+
         // 4. 状态差分 → 事件 + 可见性
         if effective != last_status {
             crate::flog!(
-                "[smtc] status -> {} (t+{}ms)",
+                "[smtc] status -> {} (t+{}ms, sound={:?}{})",
                 effective,
-                start.elapsed().as_millis()
+                start.elapsed().as_millis(),
+                sounding,
+                if by_watchdog.is_some() { ", level watchdog: smtc status lagging" } else { "" }
             );
             {
                 let mut snap = snapshot.lock().unwrap_or_else(|e| e.into_inner());
@@ -456,7 +560,8 @@ fn watch(app: tauri::AppHandle, snapshot: Arc<Mutex<TrackSnapshot>>) {
                 snap.status_changed_at = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
+                    .unwrap_or(0)
+                    .saturating_sub(lag_ms);
             }
             let snap = snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let _ = app.emit("smtc:status", &snap);
@@ -477,10 +582,11 @@ fn watch(app: tauri::AppHandle, snapshot: Arc<Mutex<TrackSnapshot>>) {
                 }
             } else if moved {
                 stale_ticks = 0;
-            } else if inactive == Some(false)
-                && smtc_raw.as_deref() == Some("playing")
-                && title_changed_at.elapsed().as_millis() as u64 >= TRACK_GAP_SUPPRESS_MS
-            {
+            } else if sounding.unwrap_or_else(|| {
+                inactive == Some(false)
+                    && smtc_raw.as_deref() == Some("playing")
+                    && title_changed_at.elapsed().as_millis() as u64 >= TRACK_GAP_SUPPRESS_MS
+            }) {
                 // 真的在出声（音频会话 Active + raw 报 playing）但 timeline 不动：
                 // 推送端挂起。三个条件缺一不可——暂停后音频会话有 10-20s OS 迟滞
                 // 仍报 Active，若只看会话状态，暂停会被误判死并回退到迟滞路径，
@@ -568,9 +674,11 @@ fn watch(app: tauri::AppHandle, snapshot: Arc<Mutex<TrackSnapshot>>) {
         tick += 1;
         if tick.is_multiple_of(100) {
             crate::flog!(
-                "[smtc] tick={} title={:?} inactive={:?} t+{}ms",
+                "[smtc] tick={} title={:?} sound={:?} inflink={} inactive={:?} t+{}ms",
                 tick,
                 raw_title.as_deref().unwrap_or(""),
+                sounding,
+                inflink,
                 inactive,
                 start.elapsed().as_millis()
             );
@@ -918,7 +1026,7 @@ fn handle_playpause(
         }
         (_, None) => (false, false),
     };
-    if smtc_ok && verify_status(m, expect_opt, before.as_deref(), 2500) {
+    if smtc_ok && verify_status(m, expect_opt, &effective, before.as_deref(), snapshot, 2500) {
         crate::flog!("[{}] confirmed (smtc channel)", id);
         return;
     }
@@ -937,7 +1045,7 @@ fn handle_playpause(
                         },
                     );
                     ever_smtc_ok |= smtc_ok;
-                    if smtc_ok && verify_status(m, expect_opt, before.as_deref(), 2500) {
+                    if smtc_ok && verify_status(m, expect_opt, &effective, before.as_deref(), snapshot, 2500) {
                         crate::flog!("[{}] confirmed (directed retry {})", id, attempt);
                         return;
                     }
@@ -949,7 +1057,7 @@ fn handle_playpause(
                 // SMTC 通道确认从未送达 → toggle 无反向风险
                 crate::flog!("[{}] smtc channel dead, media key toggle", id);
                 send_media_key(VK_MEDIA_PLAY_PAUSE);
-                if verify_status(m, expect_opt, before.as_deref(), 2500) {
+                if verify_status(m, expect_opt, &effective, before.as_deref(), snapshot, 2500) {
                     crate::flog!("[{}] confirmed (media key)", id);
                 } else {
                     crate::flog!("[{}] unconfirmed (media key)", id);
@@ -1036,32 +1144,50 @@ fn send_smtc_direct(
     op.and_then(|o| o.get()).is_ok()
 }
 
-/// 状态验证：Some(expect) = 定向验证达到期望状态（状态已经是期望值也算
-/// 成功，兼容手动操作后的场景）；None = toggle 验证与 before 不同（翻转）。
-/// 定向模式比"翻转"精确：状态延迟不再被误判为失败。
+/// 状态验证：优先看音频峰值（即时、不依赖插件）；电平不可用（没有会话/被静音）
+/// 或 toggle 模式下，看已判定的状态，再看 SMTC 原始状态。
+/// Some(expect) = 定向验证达到期望状态（状态已经是期望值也算成功，兼容手动操作后的
+/// 场景）；None = toggle 验证与命令前不同（eff_before = 命令前已判定的状态，
+/// raw_before = 命令前的原始状态）。
 fn verify_status(
     m: &GlobalSystemMediaTransportControlsSessionManager,
     expect: Option<&str>,
-    before: Option<&str>,
+    eff_before: &str,
+    raw_before: Option<&str>,
+    snapshot: &Arc<Mutex<TrackSnapshot>>,
     window_ms: u64,
 ) -> bool {
-    let checks = (window_ms / 250).max(1);
+    let checks = (window_ms / TICK_MS).max(1);
+    let mut silent_streak = 0u32;
     for _ in 0..checks {
-        std::thread::sleep(Duration::from_millis(250));
-        let now = smtc_raw_status(m);
-        match expect {
-            Some(e) => {
-                if now.as_deref() == Some(e) {
+        std::thread::sleep(Duration::from_millis(TICK_MS));
+        // 暂停方向要求连续三拍静音：滤掉乐句间隙的瞬时零读数
+        let expect_sound = expect.map(|e| e == "playing");
+        match (crate::volume::peak_monitor().is_sounding(), expect_sound) {
+            (Some(false), Some(false)) => {
+                silent_streak += 1;
+                if silent_streak >= 3 {
                     return true;
                 }
+                continue;
             }
-            None => {
-                if let (Some(n), Some(b)) = (now.as_deref(), before) {
-                    if n != b {
-                        return true;
-                    }
-                }
+            (Some(true), Some(true)) => return true,
+            (Some(_), Some(_)) => {
+                silent_streak = 0;
+                continue;
             }
+            _ => {}
+        }
+        if let Ok(snap) = snapshot.lock() {
+            if !snap.status.is_empty() && snap.status != eff_before {
+                return true;
+            }
+        }
+        let now = smtc_raw_status(m);
+        match (expect, now.as_deref()) {
+            (Some(e), Some(n)) if n == e => return true,
+            (None, Some(n)) if raw_before.is_some_and(|b| b != n) => return true,
+            _ => {}
         }
     }
     false
@@ -1258,6 +1384,71 @@ mod playpause_tests {
                 other => panic!("unexpected {:?}", other),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::*;
+
+    const N: usize = 40;
+
+    #[test]
+    fn raw_stuck_playing_pauses_only_after_sustained_silence() {
+        let need = ticks_of(WATCH_SILENCE_MS) as usize;
+        let mut w = Hysteresis::default();
+        for i in 1..need {
+            assert_eq!(watchdog_status(&mut w, Some(false), Some("playing"), false), None, "tick {i}");
+        }
+        assert_eq!(watchdog_status(&mut w, Some(false), Some("playing"), false), Some("paused"));
+        assert_eq!(w.silent as usize, need);
+    }
+
+    #[test]
+    fn track_gap_holds_off_the_pause() {
+        let mut w = Hysteresis::default();
+        for _ in 0..N {
+            assert_eq!(watchdog_status(&mut w, Some(false), Some("playing"), true), None);
+        }
+        // 宽限一结束立即判暂停（静音早已够久）
+        assert_eq!(watchdog_status(&mut w, Some(false), Some("playing"), false), Some("paused"));
+    }
+
+    #[test]
+    fn raw_stuck_paused_resumes_on_sustained_sound() {
+        let need = ticks_of(WATCH_SOUND_MS) as usize;
+        let mut w = Hysteresis::default();
+        for i in 1..need {
+            assert_eq!(watchdog_status(&mut w, Some(true), Some("paused"), false), None, "tick {i}");
+        }
+        assert_eq!(watchdog_status(&mut w, Some(true), Some("paused"), false), Some("playing"));
+        assert_eq!(watchdog_status(&mut w, Some(true), Some("stopped"), false), Some("playing"));
+    }
+
+    #[test]
+    fn stays_out_when_raw_agrees_or_meter_unavailable() {
+        let mut w = Hysteresis::default();
+        for _ in 0..N {
+            assert_eq!(watchdog_status(&mut w, Some(true), Some("playing"), false), None);
+            assert_eq!(watchdog_status(&mut w, Some(false), Some("paused"), false), None);
+            assert_eq!(watchdog_status(&mut w, None, Some("playing"), false), None);
+            assert_eq!(watchdog_status(&mut w, None, Some("paused"), false), None);
+        }
+    }
+
+    #[test]
+    fn brief_sound_resets_the_silence_count() {
+        let need = ticks_of(WATCH_SILENCE_MS) as usize;
+        let mut w = Hysteresis::default();
+        // 离阈值差一拍时响了一声：重新计数（网易云卡顿造成的短暂出声不该被累积成暂停）
+        for _ in 0..need - 1 {
+            assert_eq!(watchdog_status(&mut w, Some(false), Some("playing"), false), None);
+        }
+        assert_eq!(watchdog_status(&mut w, Some(true), Some("playing"), false), None);
+        for i in 1..need {
+            assert_eq!(watchdog_status(&mut w, Some(false), Some("playing"), false), None, "tick {i}");
+        }
+        assert_eq!(watchdog_status(&mut w, Some(false), Some("playing"), false), Some("paused"));
     }
 }
 
