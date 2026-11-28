@@ -420,7 +420,24 @@ pub fn run() {
                 fullscreen: std::sync::atomic::AtomicBool::new(false),
             });
 
-            // 初始布局 + 托盘
+            // 初始布局 + 托盘。
+            // 先等决策线程给出首个播放状态（通常几十毫秒，最多等 0.6 秒），再决定
+            // 浮窗显不显示：此刻不该显示的（开机自启时网易云没在放歌）直接按隐藏
+            // 登记，免得浮窗先出现两秒再淡出；之后开始播放走正常的恢复流程
+            for _ in 0..40 {
+                let first_status_known = {
+                    let st = handle.state::<AppState>();
+                    let snap = st.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                    !snap.status.is_empty()
+                };
+                if first_status_known {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            if !visibility::should_be_visible(&handle) {
+                visibility::mark_never_shown_hidden(&settings.mode);
+            }
             let _ = modes::show_mode(&handle, &settings.mode, &settings);
             tray::create_tray(&handle)?;
 

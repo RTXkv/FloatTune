@@ -192,14 +192,15 @@ export function mountSettings() {
   bindRange(
     "r-active",
     "v-active",
-    () => current.active_opacity,
+    // 标签按百分比显示，取值要乘回 100（此前显示成 "1%"、"0.28%"）
+    () => Math.round(current.active_opacity * 100),
     (v) => (current.active_opacity = v / 100),
     (v) => `${v}%`
   );
   bindRange(
     "r-idle",
     "v-idle",
-    () => current.idle_opacity,
+    () => Math.round(current.idle_opacity * 100),
     (v) => (current.idle_opacity = v / 100),
     (v) => `${v}%`
   );

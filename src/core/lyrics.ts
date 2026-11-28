@@ -69,8 +69,9 @@ export async function fetchLyrics(
     const joined = lines.map((l) => l.text).join("|");
     const instrumental =
       payload.pure_music === true ||
-      lines.length === 0 ||
-      (lines.length <= 4 && /纯音乐|请欣赏|instrumental/i.test(joined));
+      // 整句和逐字歌词都没有才算没歌词（只有逐字歌词的歌不能当纯音乐丢掉）
+      (lines.length === 0 && kar.length === 0) ||
+      (lines.length > 0 && lines.length <= 4 && /纯音乐|请欣赏|instrumental/i.test(joined));
     const origTexts = lines.length
       ? lines.map((l) => l.text)
       : kar.map((l) => l.words.map((w) => w.text).join(""));

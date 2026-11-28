@@ -704,6 +704,23 @@ fn payload_mem_put(key: String, p: LyricPayload) {
     m.insert(key, p);
 }
 
+/// 搜索记录里的封面直链：按 标题|歌手 查，且必须对应同一首歌（song_id 一致）。
+/// 用于按精确 ID 取歌词时补上搜索封面
+fn search_pic_for(
+    dir: &std::path::Path,
+    key: &Mutex<HashMap<String, TrackKey>>,
+    title: &str,
+    artist: &str,
+    sid: u64,
+) -> Option<String> {
+    let nk = format!("t:{}|{}", norm(title), norm(artist));
+    let mut map = key.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if map.is_empty() {
+        map = load_trackmap(dir);
+    }
+    map.get(&nk).filter(|k| k.song_id == sid).and_then(|k| k.pic_url.clone())
+}
+
 /// 完整管线：内存 payload 缓存 →（闸门）→ 内存映射缓存 → 磁盘映射缓存 →
 /// InfLink ID 直取 / 搜索匹配 → 歌词 → 落盘。
 /// 错误带结构化前缀（net:/nomatch:/nolyric:），前端按前缀决定是否重试。
@@ -729,7 +746,8 @@ pub async fn fetch_lyrics_full(
     // 1. 定位歌曲 ID：InfLink 精确 ID 优先（零误配），
     //    否则走 id 映射缓存（内存优先，磁盘兜底；低置信条目重新解析）
     let (song_id, dur_cached, pic_url) = if let Some(sid) = song_id_hint {
-        (sid, duration_ms, None)
+        // 精确 ID 本身不带封面直链：从同一首歌的搜索记录里取（有的话）
+        (sid, duration_ms, search_pic_for(dir, key, title, artist, sid))
     } else {
         let mut map = key.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if map.is_empty() {
@@ -760,6 +778,9 @@ pub async fn fetch_lyrics_full(
     // 2. 歌词缓存。歌词内容不变，同版本缓存永久有效；旧版本条目缺字段
     //    （如没有翻译），视为过期，联网重取后覆盖
     let cache = lyric_cache_path(dir, song_id);
+    // 过期条目里的封面继续沿用：升级缓存只需重取歌词，不必把封面再下载一遍
+    // （否则每首老歌第一次播放都要多下一次封面图；按 ID 取时还会把封面弄丢）
+    let mut old_cover: Option<String> = None;
     if let Ok(s) = fs::read_to_string(&cache) {
         if let Ok(p) = serde_json::from_str::<LyricPayload>(&s) {
             if p.schema >= LYRIC_SCHEMA {
@@ -767,6 +788,7 @@ pub async fn fetch_lyrics_full(
                 return Ok(p);
             }
             crate::flog!("[netease] 歌词缓存 v{} 过期，重取 id={}", p.schema, song_id);
+            old_cover = p.cover_b64;
         }
     }
 
@@ -775,9 +797,10 @@ pub async fn fetch_lyrics_full(
     if raw.lrc.trim().is_empty() && raw.timed.is_none() {
         return Err("nolyric: 这首歌没有歌词（可能是纯音乐）".into());
     }
-    let cover_b64 = match &pic_url {
-        Some(u) => client.fetch_cover_image(u).await,
-        None => None,
+    let cover_b64 = match (&pic_url, &old_cover) {
+        (_, Some(c)) => Some(c.clone()),
+        (Some(u), None) => client.fetch_cover_image(u).await,
+        (None, None) => None,
     };
     let payload = LyricPayload {
         song_id,

@@ -132,13 +132,23 @@ fn run_dissolve(w: &tauri::WebviewWindow, app: &AppHandle, expected: Option<u64>
     });
 }
 
-/// 当前可见性决策（与具体形态无关的公共条件）
-fn visible_decision(app: &AppHandle) -> bool {
+/// 当前是否应该可见（与具体形态无关的公共条件）
+pub fn should_be_visible(app: &AppHandle) -> bool {
     let state = app.state::<crate::AppState>();
     let s = state.settings.lock().unwrap_or_else(|e| e.into_inner());
     let fs = state.fullscreen.load(std::sync::atomic::Ordering::Relaxed);
     let playing = state.snapshot.lock().unwrap_or_else(|e| e.into_inner()).status == "playing";
     (!s.show_only_playing || playing) && (!s.hide_fullscreen || !fs)
+}
+
+/// 把一个**从未显示过**的窗口登记为"已隐藏"。
+/// 只在启动时用：不该显示的窗口（开机自启时网易云没在放歌）不会先显示两秒再淡出。
+/// 之后播放开始时走正常的恢复流程。
+pub fn mark_never_shown_hidden(label: &str) {
+    with_vis(label, |st| {
+        st.dissolved = true;
+        st.gen += 1;
+    });
 }
 
 /// 依据播放状态/全屏状态重算当前形态窗口的可见性。
@@ -147,7 +157,7 @@ fn visible_decision(app: &AppHandle) -> bool {
 pub fn update_visibility(app: &AppHandle) {
     let state = app.state::<crate::AppState>();
     let s = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let visible = visible_decision(app);
+    let visible = should_be_visible(app);
     let Some(w) = app.get_webview_window(&s.mode) else { return };
     let hidden = is_dissolved(&s.mode);
 
@@ -156,7 +166,6 @@ pub fn update_visibility(app: &AppHandle) {
             // 恢复：mark_onscreen 推进代数，使 dissolve 的 hide 定时器等旧任务失效
             crate::flog!("[vis] restore {} tid={:?}", s.mode, std::thread::current().id());
             mark_onscreen(&s.mode);
-            let gen = gen_of(&s.mode);
             let _ = w.show();
             crate::win32::reassert_topmost(&w);
             let _ = w.set_ignore_cursor_events(s.clickthrough_lock);
@@ -174,12 +183,14 @@ pub fn update_visibility(app: &AppHandle) {
             let mode2 = s.mode.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(90));
-                // 期间又发生状态翻转（如快速暂停）→ 放弃，交给最新决策
-                if gen_of(&mode2) != gen {
-                    return;
-                }
                 if let Some(w2) = app2.get_webview_window(&mode2) {
+                    // 尺寸总是复位（否则 +1px 会被记进位置记忆）；
+                    // 期间窗口又被隐藏的话不淡入，交给溶解流程
                     let _ = w2.set_size(tauri::PhysicalSize::new(sz.width, sz.height));
+                    if is_dissolved(&mode2) {
+                        crate::flog!("[vis] restore cancelled (hidden again)");
+                        return;
+                    }
                     // 淡回
                     let _ = w2.eval("document.getElementById('app').style.opacity='';");
                     let _ = app2.emit_to(&mode2, "vis", true);
@@ -218,7 +229,7 @@ pub fn update_visibility(app: &AppHandle) {
             if gen_of(&mode) != gen {
                 return;
             }
-            if visible_decision(&app2) {
+            if should_be_visible(&app2) {
                 return; // 延迟期间恢复播放，什么都不用做
             }
             if let Some(w2) = app2.get_webview_window(&mode) {

@@ -6,9 +6,9 @@ export interface SubLine {
    * 设置副行内容。durMs = 该句时长（溢出时与主行同款单向滚动）。
    * 内容没变则什么都不做（每 100ms 调一次）。
    *
-   * fitWith：空间不够时不显示副行（小尺寸的条形、大字号下不硬挤）
+   * fitWith：空间不够时副行不占位（display:none），小尺寸的条形、大字号下不硬挤
    * - 元素：主行元素，按"主行 + 副行"的总高度判断
-   * - "content"：按容器里全部内容的总高度判断（多行样式：上下文行本来就可能放不下）
+   * - "content"：按容器里全部内容的总高度判断（多行样式：连同上下文行一起算）
    * - 不传：不判断
    */
   set(text: string, durMs: number, fitWith?: HTMLElement | "content" | null): void;
@@ -35,27 +35,48 @@ export function createSubLine(container: HTMLElement, className: string): SubLin
     return el;
   }
 
+  /**
+   * 加上副行后放得下吗。
+   *
+   * 必须用各行内容的自然高度（scrollHeight），不能用盒子高度：歌词行带
+   * overflow:hidden，在纵向弹性布局里是"可压缩"的——放不下时浏览器不会让内容
+   * 溢出，而是把行压扁（16px 的字被压进 9px 高的盒子里），容器于是永远报告
+   * "没有溢出"。
+   */
+  function fits(e: HTMLElement, fitWith: HTMLElement | "content"): boolean {
+    if (container.clientHeight <= 0) return true;
+    const gap = parseFloat(getComputedStyle(container).rowGap) || 0;
+    if (fitWith === "content") {
+      const kids = Array.from(container.children) as HTMLElement[];
+      const total = kids.reduce((sum, c) => sum + c.scrollHeight, 0);
+      return total + gap * Math.max(0, kids.length - 1) <= container.clientHeight;
+    }
+    return fitWith.scrollHeight + e.scrollHeight + gap <= container.clientHeight;
+  }
+
   function set(next: string, durMs: number, fitWith?: HTMLElement | "content" | null): void {
     const e = get();
-    if (next === text) return;
-    text = next;
-    if (!next) {
-      stopLyricScroll(e);
-      e.textContent = "";
-      e.style.visibility = "";
+    if (next === text) {
+      // 内容没变。除非此刻正因放不下而隐藏（窗口可能被拉高了），否则什么都不做
+      if (!next || e.style.display !== "none") return;
+    } else {
+      text = next;
+      if (!next) {
+        stopLyricScroll(e);
+        e.textContent = "";
+        e.style.display = "";
+        return;
+      }
+      e.textContent = next;
+      restartLyricScroll(e, durMs);
+    }
+    if (!fitWith) {
+      e.style.display = "";
       return;
     }
-    e.textContent = next;
-    restartLyricScroll(e, durMs);
-    if (container.clientHeight > 0) {
-      const noRoom =
-        fitWith === "content"
-          ? container.scrollHeight > container.clientHeight
-          : fitWith
-            ? fitWith.offsetHeight + e.offsetHeight + 2 > container.clientHeight
-            : false;
-      e.style.visibility = noRoom ? "hidden" : "";
-    }
+    // 先让它参与布局再量（display:none 的元素量不出高度）
+    e.style.display = "";
+    if (!fits(e, fitWith)) e.style.display = "none";
   }
 
   return { set, clear: () => set("", 0) };
