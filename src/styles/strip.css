@@ -44,7 +44,8 @@
   background-size: cover;
   background-position: center;
   flex-shrink: 0;
-  transition: filter 0.3s;
+  /* opacity 供封面交叉淡入淡出使用 */
+  transition: filter 0.3s, opacity 0.16s ease;
   cursor: move;
 }
 
@@ -295,11 +296,35 @@ body.paused .lyr-anim {
 }
 
 .progress-fill {
+  position: relative;
   height: 100%;
   width: 0%;
   border-radius: 2px;
   background: linear-gradient(90deg, #4f8cff, #a05cff);
   transition: width 0.25s linear;
+}
+
+/* 进度末端光点：一点"活着"的观感；时长未知时由 JS 加 .empty 隐藏 */
+.progress-fill::after {
+  content: "";
+  position: absolute;
+  right: -1px;
+  top: 50%;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  transform: translateY(-50%);
+  background: #fff;
+  box-shadow: 0 0 4px rgba(255, 255, 255, 0.55);
+}
+
+.progress-fill.empty::after {
+  display: none;
+}
+
+/* 暂停态的播放键呼吸微光 */
+body.paused #btn-play {
+  animation: playBreathe 2.6s ease-in-out infinite;
 }
 
 /* 滚动歌词（条形）：单行横条跟字 */

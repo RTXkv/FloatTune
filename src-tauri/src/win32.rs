@@ -51,6 +51,23 @@ pub fn taskbar_rect() -> Option<RECT> {
     }
 }
 
+/// 整个虚拟桌面（所有显示器）的边界 (x, y, w, h)，物理像素。
+/// 位置记忆的合法性校验用：窗口可能停在副屏，只按主屏校验会把副屏位置
+/// 误判为污染数据
+pub fn virtual_screen_bounds() -> (i32, i32, i32, i32) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+    unsafe {
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(800);
+        let h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(600);
+        (x, y, w, h)
+    }
+}
+
 /// 重新申明置顶：QQ/微信等小程序面板也是 topmost，会在 z 序上压过我们，
 /// 周期性把窗口拉回 TOPMOST（不移动、不激活）
 pub fn reassert_topmost(win: &tauri::WebviewWindow) {
@@ -241,7 +258,21 @@ pub fn netease_window_title() -> Option<String> {
     }
     // 选出真正的"歌名 - 歌手"标题：排除桌面歌词/客户端本身/GDI+/SMTC 系统窗口，
     // 优先含 " - " 的标题（歌名 - 歌手），其次 OrpheusBrowserHost 类
-    let excluded = ["桌面歌词", "网易云音乐", "GDI+ Window", "MediaPlayer SMTC window"];
+    // 排除桌面歌词/客户端本身/GDI+/SMTC 系统窗口，以及网易云启动、关闭期间
+    // 出现的辅助窗口（输入法占位/BetterNCM 面板/迷你播放器）——此前它们会被
+    // 第三回退当成歌名，触发无意义的歌词搜索与封面任务。
+    // （代价：网易云只开"迷你播放器"模式时取不到标题，浮窗按已关闭处理）
+    let excluded = [
+        "桌面歌词",
+        "网易云音乐",
+        "GDI+ Window",
+        "MediaPlayer SMTC window",
+        "Default IME",
+        "MSCTFIME UI",
+        "HintWnd",
+        "BetterNCM",
+        "迷你播放器",
+    ];
     let is_excluded = |t: &str| excluded.iter().any(|e| t.contains(e));
     let hit = ctx
         .hits

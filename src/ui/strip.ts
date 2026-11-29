@@ -186,15 +186,21 @@ export function mountStrip() {
     const cov = apiCover || t.cover_b64 || "";
     if (coverEl.dataset.src !== cov) {
       coverEl.dataset.src = cov;
-      if (cov) {
-        coverEl.style.backgroundImage = `url("${cov}")`;
-        coverEl.classList.remove("no-cover");
-        coverEl.textContent = "";
-      } else {
-        coverEl.style.backgroundImage = "";
-        coverEl.classList.add("no-cover");
-        coverEl.textContent = "♪";
-      }
+      // 封面交叉淡入：旧图快速淡出、换图后淡回（160ms），替代生硬瞬切
+      coverEl.style.opacity = "0";
+      window.setTimeout(() => {
+        if (coverEl.dataset.src !== cov) return; // 期间又切了封面
+        if (cov) {
+          coverEl.style.backgroundImage = `url("${cov}")`;
+          coverEl.classList.remove("no-cover");
+          coverEl.textContent = "";
+        } else {
+          coverEl.style.backgroundImage = "";
+          coverEl.classList.add("no-cover");
+          coverEl.textContent = "♪";
+        }
+        coverEl.style.opacity = "";
+      }, 160);
     }
 
     const title = t.title || "未在播放";
@@ -505,6 +511,7 @@ export function mountStrip() {
     }
     const dur = t.timeline_valid && t.duration_ms > 0 ? t.duration_ms : apiDuration;
     const pos = clock.nowMs();
+    fillEl.classList.toggle("empty", dur <= 0);
     if (dur > 0) {
       fillEl.style.width = `${Math.min(100, Math.max(0, (pos / dur) * 100))}%`;
     } else {

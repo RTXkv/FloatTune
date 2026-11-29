@@ -15,13 +15,23 @@ fn get_window(app: &AppHandle, label: &str) -> Option<WebviewWindow> {
     app.get_webview_window(label)
 }
 
-/// 校验记忆位置：窗口至少要有 160x80 物理像素在主屏内，否则视为污染数据返回 None
-fn sanitize_pos(pos: (f64, f64, f64, f64), mw: f64, mh: f64) -> Option<(f64, f64, f64, f64)> {
+/// 校验记忆位置：按最小尺寸的窗口与**虚拟桌面**（全部显示器）的交集判定，
+/// 至少 160x80 物理像素在屏内，否则视为污染数据返回 None。
+/// （此前只按主屏校验：窗口放在副屏时 x 超出主屏宽，每次启动都被误判污染）
+fn sanitize_pos(
+    pos: (f64, f64, f64, f64),
+    vx: f64,
+    vy: f64,
+    vw: f64,
+    vh: f64,
+) -> Option<(f64, f64, f64, f64)> {
     let (x, y, w, h) = pos;
-    // 只校验位置是否大半在主屏内；w/h 为 0 表示从未调整过大小（尺寸走默认值）
+    // w/h 为 0 表示从未调整过大小（尺寸走默认值），按最小可用窗口估计
     let min_w = w.max(300.0);
     let min_h = h.max(200.0);
-    if x < 160.0 - min_w || y < 80.0 - min_h || x > mw - 160.0 || y > mh - 80.0 {
+    let inter_w = (x + min_w).min(vx + vw) - x.max(vx);
+    let inter_h = (y + min_h).min(vy + vh) - y.max(vy);
+    if inter_w < 160.0 || inter_h < 80.0 {
         return None;
     }
     Some(pos)
@@ -65,6 +75,9 @@ pub fn show_mode(app: &AppHandle, mode: &str, settings: &Settings) -> Result<(),
     };
 
     let (mw, mh, sc) = primary_monitor_info(&win);
+    // 位置合法性按虚拟桌面（全部显示器）校验；默认定位仍以主屏为基准
+    let (vx, vy, vw, vh) = crate::win32::virtual_screen_bounds();
+    let (vx, vy, vw, vh) = (vx as f64, vy as f64, vw as f64, vh as f64);
     let remembered = settings
         .positions
         .get(mode)
@@ -77,7 +90,7 @@ pub fn show_mode(app: &AppHandle, mode: &str, settings: &Settings) -> Result<(),
             )
         })
         // 记忆位置可能被屏幕外坐标污染（历史 bug），先校验
-        .and_then(|p| sanitize_pos(p, mw, mh));
+        .and_then(|p| sanitize_pos(p, vx, vy, vw, vh));
     let u = settings.ui_scale.clamp(0.7, 1.6);
     let (x, y, w, h) = match mode {
         "strip" => {

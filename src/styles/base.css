@@ -41,3 +41,15 @@ button svg {
 .dz {
   cursor: move;
 }
+
+/* 暂停时播放键的呼吸微光（卡片大按钮 / 条形播放键共用）：极低幅度，
+   只在暂停态轻轻提示"当前处于暂停" */
+@keyframes playBreathe {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(255, 255, 255, 0);
+  }
+  50% {
+    box-shadow: 0 0 9px 1px rgba(255, 255, 255, 0.13);
+  }
+}

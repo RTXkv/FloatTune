@@ -585,6 +585,10 @@ fn trackmap_path(dir: &std::path::Path) -> PathBuf {
     dir.join("trackmap.json")
 }
 
+/// 容量上限：只增不减的映射表长期会膨胀；超限整体清空重建
+///（代价 = 后续每首歌重新搜索一次，与 payload 内存缓存同一策略）
+const TRACKMAP_MAX: usize = 5000;
+
 fn load_trackmap(dir: &std::path::Path) -> HashMap<String, TrackKey> {
     fs::read_to_string(trackmap_path(dir))
         .ok()
@@ -715,10 +719,21 @@ fn search_pic_for(
 ) -> Option<String> {
     let nk = format!("t:{}|{}", norm(title), norm(artist));
     let mut map = key.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut from_disk = false;
     if map.is_empty() {
         map = load_trackmap(dir);
+        from_disk = true;
     }
-    map.get(&nk).filter(|k| k.song_id == sid).and_then(|k| k.pic_url.clone())
+    let pic = map
+        .get(&nk)
+        .filter(|k| k.song_id == sid)
+        .and_then(|k| k.pic_url.clone());
+    if from_disk {
+        // 磁盘映射装回内存缓存：ID 路径自身不产生搜索记录，不写回的话
+        // 内存映射永远为空，每次切歌都要重新读盘解析整个 trackmap
+        *key.lock().unwrap_or_else(|e| e.into_inner()) = map.clone();
+    }
+    pic
 }
 
 /// 完整管线：内存 payload 缓存 →（闸门）→ 内存映射缓存 → 磁盘映射缓存 →
@@ -752,6 +767,8 @@ pub async fn fetch_lyrics_full(
         let mut map = key.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if map.is_empty() {
             map = load_trackmap(dir);
+            // 装回内存缓存（同 search_pic_for：磁盘只读一次）
+            *key.lock().unwrap_or_else(|e| e.into_inner()) = map.clone();
         }
         match map.get(&nk) {
             Some(k) if k.pic_url.is_some() && k.score >= MIN_MATCH_SCORE => {
@@ -762,10 +779,18 @@ pub async fn fetch_lyrics_full(
                     .resolve(title, artist, duration_ms)
                     .await
                     .map_err(|e| e.to_reason())?;
-                map.insert(
-                    nk.clone(),
-                    TrackKey { song_id: sid, duration_ms: dur, pic_url: pic.clone(), score },
-                );
+                let entry = TrackKey {
+                    song_id: sid,
+                    duration_ms: dur,
+                    pic_url: pic.clone(),
+                    score,
+                };
+                map.insert(nk.clone(), entry.clone());
+                if map.len() > TRACKMAP_MAX {
+                    crate::flog!("[netease] trackmap 超过 {} 条，清空重建", TRACKMAP_MAX);
+                    map.clear();
+                    map.insert(nk.clone(), entry);
+                }
                 if let Ok(s) = serde_json::to_string(&map) {
                     atomic_write(&trackmap_path(dir), &s);
                 }

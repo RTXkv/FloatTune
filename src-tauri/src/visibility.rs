@@ -60,6 +60,14 @@ pub fn is_dissolved(label: &str) -> bool {
     vis_state_of(label).dissolved
 }
 
+/// 恢复流程的 ±1px 尺寸抖动进行中。抖动产生的 Resized 事件不得写入位置记忆
+///（只差 1px 且会被随后的复位覆盖，但能精准避开就不留脏数据）
+static NUDGING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn is_nudging() -> bool {
+    NUDGING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// 标记窗口恢复显示：清除溶解标记并推进代数（使未决的隐藏/溶解任务失效）。
 /// 仅应在“窗口变为可见”的路径调用（show_mode / 恢复分支）。
 pub fn mark_onscreen(label: &str) {
@@ -177,7 +185,9 @@ pub fn update_visibility(app: &AppHandle) {
                 let _ = app.emit_to(&s.mode, "vis", true);
                 return;
             }
-            // show 后尺寸抖动强制 WebView2 重绘（防冻结 Blank）
+            // show 后尺寸抖动强制 WebView2 重绘（防冻结 Blank）；期间产生的
+            // Resized 事件由 NUDGING 挡住，不写入位置记忆
+            NUDGING.store(true, std::sync::atomic::Ordering::Relaxed);
             let _ = w.set_size(tauri::PhysicalSize::new(sz.width + 1, sz.height + 1));
             let app2 = app.clone();
             let mode2 = s.mode.clone();
@@ -186,6 +196,7 @@ pub fn update_visibility(app: &AppHandle) {
                 if let Some(w2) = app2.get_webview_window(&mode2) {
                     // 尺寸总是复位（否则 +1px 会被记进位置记忆）；
                     // 期间窗口又被隐藏的话不淡入，交给溶解流程
+                    NUDGING.store(false, std::sync::atomic::Ordering::Relaxed);
                     let _ = w2.set_size(tauri::PhysicalSize::new(sz.width, sz.height));
                     if is_dissolved(&mode2) {
                         crate::flog!("[vis] restore cancelled (hidden again)");

@@ -20,7 +20,7 @@
 //! InfLink 正常时 raw 先翻转，看门狗不会介入。
 
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -85,8 +85,19 @@ const INFLINK_STALE_TICKS: u32 = 40;
 const WATCH_SILENCE_MS: u64 = 3000;
 /// 电平看门狗：SMTC 状态说暂停、却持续出声达到此时长才判播放
 const WATCH_SOUND_MS: u64 = 480;
-/// 切歌后这段时间内（且此前在播放）静音不判暂停：给新歌加载留时间，避免浮窗闪隐闪现
+/// 切歌后这段时间内（且此前在播放、新歌还没出过声）静音不判暂停：给新歌加载
+/// 留时间，避免浮窗闪隐闪现。新歌第一次出声即解除——出声后的手动暂停照常 3s 判定
 const ONSET_WAIT_MS: u64 = 8000;
+/// 封面线程占用超过此时长视为被挂起的 RPC 卡死，接管重发
+const COVER_STUCK_MS: u64 = 30_000;
+
+/// 当前 Unix 毫秒（用于 CoverGate 的占用计时）
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 /// 毫秒 → 拍数（向上取整，至少 1）
 fn ticks_of(ms: u64) -> u32 {
@@ -304,8 +315,57 @@ fn kind_of(cmd: MediaCommand) -> u8 {
     }
 }
 
-/// 执行一个同类型批次
+/// 执行一个同类型批次。
+///
+/// SMTC 的发送与验证都是跨进程 RPC，网易云 SMTC 端挂起时会**永久阻塞**——
+/// 采样路径早已隔离（SmtcSample 缓存），这里是最后一块直连。整批执行放到
+/// 一次性"牺牲线程"上，worker 只等有限时间：正常批次 <5s 完成；超时则放弃
+/// 本批继续消费队列（卡住的线程泄漏在后台，与 smtc-sample 同一哲学：
+/// 牺牲线程的卡死不拖垮其他通路）。
+const CMD_EXEC_TIMEOUT_MS: u64 = 20_000;
+
 fn execute_batch(
+    manager: Option<&GlobalSystemMediaTransportControlsSessionManager>,
+    batch: &[QueuedCommand],
+    first_id: u64,
+    snapshot: &Arc<Mutex<TrackSnapshot>>,
+) {
+    let Some(m) = manager.cloned() else {
+        // 无 manager：媒体键兜底路径不涉及 SMTC RPC，不会挂
+        execute_batch_inner(None, batch, first_id, snapshot);
+        return;
+    };
+    let snapshot2 = snapshot.clone();
+    let batch2 = batch.to_vec();
+    let m2 = m.clone();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new()
+        .name("cmd-exec".into())
+        .spawn(move || {
+            let _com = CoInitGuard::new();
+            execute_batch_inner(Some(&m2), &batch2, first_id, &snapshot2);
+            let _ = done_tx.send(());
+        })
+        .is_ok();
+    if !spawned {
+        // 线程起不来（极端资源枯竭）：退回内联执行，宁可冒挂起风险也不丢命令
+        execute_batch_inner(Some(&m), batch, first_id, snapshot);
+        return;
+    }
+    if done_rx
+        .recv_timeout(Duration::from_millis(CMD_EXEC_TIMEOUT_MS))
+        .is_err()
+    {
+        crate::flog!(
+            "[cmd#{}..{}] executor not finished in {}ms (SMTC RPC hang?), abandoning batch",
+            first_id,
+            first_id + batch.len() as u64 - 1,
+            CMD_EXEC_TIMEOUT_MS
+        );
+    }
+}
+
+fn execute_batch_inner(
     manager: Option<&GlobalSystemMediaTransportControlsSessionManager>,
     batch: &[QueuedCommand],
     first_id: u64,
@@ -434,7 +494,10 @@ fn watch(app: tauri::AppHandle, snapshot: Arc<Mutex<TrackSnapshot>>) {
         spawn_sampler(m, sample.clone());
     }
 
-    let cover_busy = Arc::new(AtomicBool::new(false));
+    let cover_gate = Arc::new(CoverGate {
+        busy: AtomicBool::new(false),
+        since_ms: AtomicU64::new(0),
+    });
 
     // 电平看门狗的采样线程（见 volume.rs）。等它给出第一个读数（最多 300ms）
     crate::volume::start_peak_sampler();
@@ -448,6 +511,8 @@ fn watch(app: tauri::AppHandle, snapshot: Arc<Mutex<TrackSnapshot>>) {
     let mut last_status = String::new();
     let mut inflink = false;
     let mut watch = Hysteresis::default();
+    // 切歌后新歌是否出过声（hold 宽限的解除条件）
+    let mut sounded_since_change = false;
     let mut last_tl_pos: u64 = 0;
     let mut stale_ticks: u32 = 0;
     let mut title_changed_at = Instant::now() - Duration::from_secs(60);
@@ -459,6 +524,9 @@ fn watch(app: tauri::AppHandle, snapshot: Arc<Mutex<TrackSnapshot>>) {
         let raw_title = crate::win32::netease_window_title();
         let inactive = crate::volume::cloudmusic_session_inactive();
         let sounding = peak.take_sounding();
+        if sounding == Some(true) {
+            sounded_since_change = true;
+        }
         let (smtc_raw, tl_now) = {
             let s = sample
                 .lock()
@@ -528,9 +596,10 @@ fn watch(app: tauri::AppHandle, snapshot: Arc<Mutex<TrackSnapshot>>) {
         };
 
         // 3.5 电平看门狗：SMTC 状态与声音矛盾时以声音为准（见 watchdog_status）。
-        //     播放中切歌后的加载期（还没出声）不算暂停
+        //     播放中切歌后、新歌还没出过声的加载期不算暂停；出声即解除宽限
         let hold = (title_changed_at.elapsed().as_millis() as u64) < ONSET_WAIT_MS
-            && last_status == "playing";
+            && last_status == "playing"
+            && !sounded_since_change;
         let by_watchdog = watchdog_status(&mut watch, sounding, smtc_raw.as_deref(), hold);
         let (effective, lag_ms) = match by_watchdog {
             Some(s) => {
@@ -635,6 +704,7 @@ fn watch(app: tauri::AppHandle, snapshot: Arc<Mutex<TrackSnapshot>>) {
 
         // 5. 曲目差分（窗口标题 "歌名 - 歌手"）
         if track_is_new {
+            sounded_since_change = false;
             if let Some((title, artist)) = title_key.as_ref() {
                 {
                     crate::flog!(
@@ -664,8 +734,8 @@ fn watch(app: tauri::AppHandle, snapshot: Arc<Mutex<TrackSnapshot>>) {
                     let _ = app.emit("smtc:track", &snap);
                     last_title_key = Some((title.clone(), artist.clone()));
 
-                    // 慢路径：后台取封面（单飞，卡住也不影响状态）
-                    kick_cover(&app, &snapshot, &manager, &cover_busy);
+                    // 慢路径：后台取封面（单飞，卡住也不影响状态；超过期限自动重发）
+                    kick_cover(&app, &snapshot, &manager, &cover_gate);
                 }
             }
         }
@@ -761,23 +831,41 @@ fn extract_ncm_id(
     None
 }
 
+/// 封面单飞闸门。除了 busy 旗标还记录占用开始时刻：执行线程里的 WinRT 调用
+///（缩略图流）没有超时，被挂起的 RPC 卡死时 busy 会**永久占位**，之后所有
+/// 封面与 InfLink 歌曲 ID 都拿不到。决策循环发现占用超过期限就接管重发；
+/// 旧线程即使事后醒来，写入前也校验歌曲代际，不会污染新歌。
+struct CoverGate {
+    busy: AtomicBool,
+    since_ms: AtomicU64,
+}
+
 /// 后台单飞取封面：SMTC 元数据请求可能卡数秒，完全隔离在独立线程
 fn kick_cover(
     app: &tauri::AppHandle,
     snapshot: &Arc<Mutex<TrackSnapshot>>,
     manager: &Option<GlobalSystemMediaTransportControlsSessionManager>,
-    busy: &Arc<AtomicBool>,
+    gate: &Arc<CoverGate>,
 ) {
-    let busy = busy.clone();
-    if busy.swap(true, Ordering::Relaxed) {
-        return;
+    // 空闲 → 直接占用；被占用且超过期限 → 视为上个线程已被 RPC 卡死，接管重发
+    if gate.busy.swap(true, Ordering::Relaxed) {
+        let since = gate.since_ms.load(Ordering::Relaxed);
+        if since != 0 && now_ms().saturating_sub(since) < COVER_STUCK_MS {
+            return;
+        }
+        crate::flog!(
+            "[smtc] cover thread stuck >{}s, re-arming",
+            COVER_STUCK_MS / 1000
+        );
     }
+    gate.since_ms.store(now_ms(), Ordering::Relaxed);
     let Some(manager) = manager.clone() else {
-        busy.store(false, Ordering::Relaxed);
+        gate.busy.store(false, Ordering::Relaxed);
         return;
     };
     let app = app.clone();
     let snapshot = snapshot.clone();
+    let gate2 = gate.clone();
     std::thread::Builder::new()
         .name("cover-fetch".into())
         .spawn(move || {
@@ -855,7 +943,7 @@ fn kick_cover(
                 attempt += 1;
                 std::thread::sleep(Duration::from_millis(1200));
             }
-            busy.store(false, Ordering::Relaxed);
+            gate2.busy.store(false, Ordering::Relaxed);
         })
         .ok();
 }

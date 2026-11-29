@@ -46,7 +46,8 @@
   background-position: center;
   flex-shrink: 0;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
-  transition: filter 0.3s;
+  /* opacity 供封面交叉淡入淡出使用 */
+  transition: filter 0.3s, opacity 0.16s ease;
 }
 
 .cover-sm.no-cover {
@@ -208,11 +209,36 @@ body.paused .lyr-anim {
 }
 
 .card-progress .fill {
+  position: relative;
   height: 100%;
   width: 0%;
   border-radius: 3px;
-  background: linear-gradient(90deg, #4f8cff, #a05cff);
+  /* 起点用封面主色的提亮色（无封面回落默认蓝），终点固定紫 */
+  background: linear-gradient(90deg, var(--accent-bright, #4f8cff), #a05cff);
   transition: width 0.25s linear;
+}
+
+/* 进度末端光点：一点"活着"的观感；时长未知时由 JS 加 .empty 隐藏 */
+.card-progress .fill::after {
+  content: "";
+  position: absolute;
+  right: -1px;
+  top: 50%;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  transform: translateY(-50%);
+  background: #fff;
+  box-shadow: 0 0 5px rgba(255, 255, 255, 0.6);
+}
+
+.card-progress .fill.empty::after {
+  display: none;
+}
+
+/* 暂停态的播放键呼吸微光 */
+body.paused .cbtn.big {
+  animation: playBreathe 2.6s ease-in-out infinite;
 }
 
 .card-progress .time {

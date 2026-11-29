@@ -236,20 +236,37 @@ export function mountCard() {
     const cov = apiCover || t.cover_b64 || "";
     if (cov && cov !== lastCover) {
       lastCover = cov;
-      coverSm.style.backgroundImage = `url("${cov}")`;
-      coverSm.classList.remove("no-cover");
-      coverSm.textContent = "";
+      // 封面交叉淡入：旧图快速淡出、换图后淡回（160ms），替代生硬瞬切
+      coverSm.style.opacity = "0";
+      window.setTimeout(() => {
+        if (lastCover !== cov) return; // 期间又切了封面，交给下一次淡入
+        coverSm.style.backgroundImage = `url("${cov}")`;
+        coverSm.classList.remove("no-cover");
+        coverSm.textContent = "";
+        coverSm.style.opacity = "";
+      }, 160);
       void extractAccent(cov).then(([r, g, b]) => {
         // 取色是异步的：期间封面可能又换了，别把旧封面的颜色写上去
         if (lastCover !== cov) return;
+        // 提亮一档给进度条渐变用（纯 accent 偏暗时看不清）
+        const lift = (c: number) => Math.round(c + (255 - c) * 0.45);
         cardEl.style.setProperty("--accent", `rgb(${r},${g},${b})`);
         cardEl.style.setProperty("--accent-soft", `rgba(${r},${g},${b},0.35)`);
+        cardEl.style.setProperty(
+          "--accent-bright",
+          `rgb(${lift(r)},${lift(g)},${lift(b)})`
+        );
       });
     } else if (!cov && lastCover) {
       lastCover = "";
-      coverSm.style.backgroundImage = "";
-      coverSm.classList.add("no-cover");
-      coverSm.textContent = "♪";
+      coverSm.style.opacity = "0";
+      window.setTimeout(() => {
+        if (lastCover) return; // 期间又来了新封面
+        coverSm.style.backgroundImage = "";
+        coverSm.classList.add("no-cover");
+        coverSm.textContent = "♪";
+        coverSm.style.opacity = "";
+      }, 160);
     }
 
     const title = t.title || "未在播放";
@@ -548,6 +565,7 @@ export function mountCard() {
     }
     const dur = t.timeline_valid && t.duration_ms > 0 ? t.duration_ms : apiDuration;
     const pos = clock.nowMs();
+    fillEl.classList.toggle("empty", dur <= 0);
     if (dur > 0) {
       fillEl.style.width = `${Math.min(100, Math.max(0, (pos / dur) * 100))}%`;
     } else {

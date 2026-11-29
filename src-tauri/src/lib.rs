@@ -131,7 +131,7 @@ fn passthrough_last() -> &'static Mutex<PassthroughMap> {
 pub fn passthrough_note(label: &str, ignore: bool) {
     passthrough_last()
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .insert(label.to_string(), ignore);
 }
 
@@ -160,7 +160,7 @@ fn spawn_region_passthrough(app: tauri::AppHandle) {
                     app.state::<AppState>()
                         .settings
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .clickthrough_lock
                 };
                 for label in ["strip", "card"] {
@@ -177,7 +177,7 @@ fn spawn_region_passthrough(app: tauri::AppHandle) {
                     let ry = (pt.y - win_pos.y) as f64;
                     let hit = window_regions()
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .get(label)
                         .map(|rs| {
                             rs.iter()
@@ -398,27 +398,25 @@ pub fn run() {
                 settings.mode = "strip".to_string();
             }
 
-            // SMTC 监听线程（RequestAsync 不依赖窗口句柄）
             // 有界命令队列：满时丢弃（极端连点的过期处理），worker 侧折叠积压
             let (tx, rx) = mpsc::sync_channel::<smtc::QueuedCommand>(32);
             let snapshot = Arc::new(Mutex::new(TrackSnapshot::default()));
-            smtc::spawn(handle.clone(), rx, snapshot.clone());
-
-            // 全屏避让
-            win32::spawn_fullscreen_watcher(handle.clone());
-
-            // 极简浮窗分区点击穿透
-            spawn_region_passthrough(handle.clone());
-
 
             handle.manage(AppState {
                 settings: Mutex::new(settings.clone()),
-                snapshot,
+                snapshot: snapshot.clone(),
                 media_tx: tx,
                 data_dir: dir.clone(),
                 lyric_key_cache: Mutex::new(HashMap::new()),
                 fullscreen: std::sync::atomic::AtomicBool::new(false),
             });
+
+            // 后台线程一律在 manage 之后启动：这些线程首拍就会 app.state::<AppState>()，
+            // 先 manage 再 spawn，杜绝启动竞态 panic 静默杀死线程——全屏避让/分区
+            // 穿透死了没有任何报错，只有重启才恢复
+            smtc::spawn(handle.clone(), rx, snapshot);
+            win32::spawn_fullscreen_watcher(handle.clone());
+            spawn_region_passthrough(handle.clone());
 
             // 初始布局 + 托盘。
             // 先等决策线程给出首个播放状态（通常几十毫秒，最多等 0.6 秒），再决定
@@ -482,8 +480,9 @@ pub fn run() {
                         throttle_save(&h2);
                     }
                     tauri::WindowEvent::Resized(size) => {
-                        // 溶解态（1x1）的尺寸不写入记忆；布局自适应由前端 CSS 完成
-                        if crate::visibility::is_dissolved(&l) {
+                        // 溶解态（1x1）与恢复抖动（±1px）产生的尺寸不写入记忆；
+                        // 布局自适应由前端 CSS 完成
+                        if crate::visibility::is_dissolved(&l) || crate::visibility::is_nudging() {
                             return;
                         }
                         let state = h2.state::<AppState>();
