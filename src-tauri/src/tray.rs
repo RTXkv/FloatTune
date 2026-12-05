@@ -39,6 +39,10 @@ pub fn build_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         s.clickthrough_lock,
         None::<&str>,
     )?;
+    let stealth_on = state
+        .stealth
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let m_stealth = check(app, "stealth", "临时隐身（幽灵模式）", stealth_on)?;
     let reposition = tauri::menu::MenuItem::with_id(app, "reposition", "重新定位窗口", true, None::<&str>)?;
     let settings_item =
         tauri::menu::MenuItem::with_id(app, "show-settings", "设置…", true, None::<&str>)?;
@@ -57,6 +61,7 @@ pub fn build_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
             &l_karaoke,
             &PredefinedMenuItem::separator(app)?,
             &unlock,
+            &m_stealth,
             &reposition,
             &settings_item,
             &PredefinedMenuItem::separator(app)?,
@@ -93,6 +98,17 @@ fn handle_menu(app: &tauri::AppHandle, id: &str) {
         }
         "quit" => {
             app.exit(0);
+            return;
+        }
+        // 隐身是瞬态标志不是设置项：直接翻转，set_stealth 内部会刷新托盘勾选
+        "stealth" => {
+            let cur = {
+                let state: tauri::State<AppState> = app.state();
+                state
+                    .stealth
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            };
+            crate::visibility::set_stealth(app, !cur);
             return;
         }
         _ => {}

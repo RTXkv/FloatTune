@@ -124,19 +124,30 @@ pub fn show_mode(app: &AppHandle, mode: &str, settings: &Settings) -> Result<(),
     // 暂停状态下改设置、或开机自启时网易云没在放歌，窗口不该闪一下再消失。
     // （在屏幕上的情况仍然照常显示——隐藏流程可能正在途中，由它照常完成）
     let already_hidden = crate::visibility::is_dissolved(mode);
+    // 幽灵模式的窗口"在屏上但不该可见"（should_be_visible 恒 false），会走进
+    // !already_hidden 分支——下方恢复流程的 eval opacity='' / vis=true 会把
+    // 幽灵透明度洗掉，必须按幽灵态重新落位
+    let was_ghosted = crate::visibility::is_ghosted(mode);
     if crate::visibility::should_be_visible(app) || !already_hidden {
         let _ = win.show();
         crate::visibility::mark_onscreen(mode);
         crate::flog!("[modes] show_mode {} end tid={:?}", mode, std::thread::current().id());
-        let _ = win.set_ignore_cursor_events(settings.clickthrough_lock);
-        // 同步分区穿透线程的缓存（mark_onscreen 后轮询恢复，需告知实际值）
-        crate::passthrough_note(mode, settings.clickthrough_lock);
-        // 恢复透明度（淡出可能把 inline opacity 置 0；直接注入 JS 兜底，不依赖事件）
-        let _ = win.eval("var a=document.getElementById('app'); if(a) a.style.opacity='';");
-        // 只定向当前形态窗口：全局广播会让刚被 dissolve 的其他窗口收到 vis=true
-        // 恢复 opacity，出现幽灵显示
-        use tauri::Emitter;
-        let _ = app.emit_to(mode, "vis", true);
+        if was_ghosted {
+            // 保持幽灵态：全穿透，不清 opacity、不发 vis（前端 vis 监听器会写 ""）
+            crate::visibility::remark_ghosted(mode);
+            let _ = win.set_ignore_cursor_events(true);
+            crate::passthrough_note(mode, true);
+        } else {
+            let _ = win.set_ignore_cursor_events(settings.clickthrough_lock);
+            // 同步分区穿透线程的缓存（mark_onscreen 后轮询恢复，需告知实际值）
+            crate::passthrough_note(mode, settings.clickthrough_lock);
+            // 恢复透明度（淡出可能把 inline opacity 置 0；直接注入 JS 兜底，不依赖事件）
+            let _ = win.eval("var a=document.getElementById('app'); if(a) a.style.opacity='';");
+            // 只定向当前形态窗口：全局广播会让刚被 dissolve 的其他窗口收到 vis=true
+            // 恢复 opacity，出现幽灵显示
+            use tauri::Emitter;
+            let _ = app.emit_to(mode, "vis", true);
+        }
     } else {
         crate::flog!("[modes] show_mode {} (kept hidden) tid={:?}", mode, std::thread::current().id());
     }

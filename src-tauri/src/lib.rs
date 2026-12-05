@@ -105,6 +105,8 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub lyric_key_cache: Mutex<HashMap<String, netease::TrackKey>>,
     pub fullscreen: std::sync::atomic::AtomicBool,
+    /// 临时隐身（幽灵模式）：见 visibility::set_stealth。非持久化状态，启动复位
+    pub stealth: std::sync::atomic::AtomicBool,
 }
 
 /// 浮窗点击穿透分区：前端上报 [x,y,w,h,kind]（物理像素，kind: 0=可交互 1=拖动区），
@@ -168,6 +170,10 @@ fn spawn_region_passthrough(app: tauri::AppHandle) {
                     if crate::visibility::is_dissolved(label) {
                         continue;
                     }
+                    // 幽灵模式（临时隐身）整窗全穿透，轮询线程不得按区域恢复可点击
+                    if crate::visibility::is_ghosted(label) {
+                        continue;
+                    }
                     let Ok(win_pos) = w.outer_position() else { continue };
                     let mut pt = POINT::default();
                     unsafe {
@@ -218,8 +224,17 @@ pub fn apply_and_broadcast(app: &tauri::AppHandle) {
         cur.clone()
     };
     let _ = modes::show_mode(app, &snap.mode, &snap);
+    // 隐身快捷键开关实时生效（热键线程轮询这个标志）
+    win32::set_stealth_hotkey_enabled(snap.stealth_hotkey);
+    // 幽灵模式下穿透状态归 ghostify 管（全穿透），别在这里按设置覆盖造成闪断
+    let stealth = app
+        .state::<AppState>()
+        .stealth
+        .load(std::sync::atomic::Ordering::Relaxed);
     if let Some(w) = app.get_webview_window(&snap.mode) {
-        let _ = w.set_ignore_cursor_events(snap.clickthrough_lock);
+        if !stealth {
+            let _ = w.set_ignore_cursor_events(snap.clickthrough_lock);
+        }
     }
     tray::refresh_tray(app);
     visibility::update_visibility(app);
@@ -409,6 +424,7 @@ pub fn run() {
                 data_dir: dir.clone(),
                 lyric_key_cache: Mutex::new(HashMap::new()),
                 fullscreen: std::sync::atomic::AtomicBool::new(false),
+                stealth: std::sync::atomic::AtomicBool::new(false),
             });
 
             // 后台线程一律在 manage 之后启动：这些线程首拍就会 app.state::<AppState>()，
@@ -417,6 +433,8 @@ pub fn run() {
             smtc::spawn(handle.clone(), rx, snapshot);
             win32::spawn_fullscreen_watcher(handle.clone());
             spawn_region_passthrough(handle.clone());
+            // 隐身快捷键（设置项 stealth_hotkey，默认关；线程内实时跟随开关注册/反注册）
+            win32::spawn_stealth_hotkey(handle.clone(), settings.stealth_hotkey);
 
             // 初始布局 + 托盘。
             // 先等决策线程给出首个播放状态（通常几十毫秒，最多等 0.6 秒），再决定

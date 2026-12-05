@@ -33,6 +33,8 @@ export interface Settings {
   show_cover: boolean;
   show_progress: boolean;
   autostart: boolean;
+  /** 临时隐身全局快捷键 Alt+F12（默认关） */
+  stealth_hotkey: boolean;
   lyric_font_size: number;
   positions: Record<string, number[]>;
   ui_scale: number;
@@ -45,6 +47,23 @@ let lastListenerErrorAt = 0;
 
 class Store {
   track: TrackSnapshot | null = null;
+
+  /**
+   * 与 Rust 快照对账（心跳低频调用）：Tauri 事件在页面装载竞态 / WebView 挂起期间
+   * 可能丢失，丢一条 smtc:status 会让前端状态与后端失联（实测出现过 2 分钟假 paused）。
+   * 状态不一致时以 Rust 快照为准纠正，下次 notify 全部 UI 重算。
+   */
+  async resyncStatus() {
+    try {
+      const snap = await invoke<TrackSnapshot>("get_state");
+      if (this.track && snap.status !== this.track.status) {
+        this.track = { ...this.track, status: snap.status };
+        this.notify();
+      }
+    } catch {
+      /* 取不到就等下一轮，不影响正常路径 */
+    }
+  }
   settings: Settings | null = null;
   fullscreen = false;
   private listeners = new Set<Listener>();

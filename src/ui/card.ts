@@ -578,6 +578,8 @@ export function mountCard() {
       invoke("debug_log", {
         msg: `state st=${t.status} pos=${Math.round(clock.nowMs())} ll=${lyricLines.length} kl=${karLines.length} lang=${lyricLang} cur="${lineCur.textContent.slice(0, 24)}"`,
       }).catch(() => {});
+      // 每 30s 与 Rust 快照对账一次：事件丢失造成的状态失联自愈（见 store.resyncStatus）
+      if (tick % (HEARTBEAT_EVERY * 3) === 0) void store.resyncStatus();
     }
   }, 100);
 

@@ -117,6 +117,10 @@ export function mountSettings() {
           <div class="row-label">开机自动启动</div>
           <label class="switch"><input type="checkbox" id="c-autostart" ${s.autostart ? "checked" : ""}/><span class="track"><span class="knob"/></span></label>
         </div>
+        <div class="row row-tight">
+          <div class="row-label">隐身快捷键 Alt+F12 <i class="hint">临时隐身（幽灵模式）：卡片降到约 8% 透明且点击全穿透，再按一次恢复；托盘菜单也可切换</i></div>
+          <label class="switch"><input type="checkbox" id="c-stealthhk" ${s.stealth_hotkey ? "checked" : ""}/><span class="track"><span class="knob"/></span></label>
+        </div>
         <div class="row">
           <div class="row-label">歌词字号<b id="v-font">${Math.round(s.lyric_font_size)}px</b></div>
           <input type="range" id="r-font" min="12" max="24" value="${Math.round(s.lyric_font_size)}" />
@@ -246,6 +250,7 @@ export function mountSettings() {
   bindToggle("c-onlyplaying", (v) => (current.show_only_playing = v));
   bindToggle("c-fs", (v) => (current.hide_fullscreen = v));
   bindToggle("c-autostart", (v) => (current.autostart = v));
+  bindToggle("c-stealthhk", (v) => (current.stealth_hotkey = v));
 
   app.querySelector("#b-reposition")!.addEventListener("click", () => {
     void invoke("reposition");

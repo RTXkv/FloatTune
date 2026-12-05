@@ -283,3 +283,89 @@ pub fn netease_window_title() -> Option<String> {
     Some(hit.1.clone())
 }
 
+
+// ---------- 临时隐身全局快捷键（Alt+F12） ----------
+
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, VK_F12,
+};
+use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE, WM_HOTKEY};
+
+/// 快捷键开关注（apply_and_broadcast 实时同步设置项；线程每轮读取）
+static STEALTH_HOTKEY_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 本线程内已注册的快捷键 ID（任意不冲突值即可）
+const HOTKEY_ID: i32 = 0xFA_11;
+
+/// 设置变更入口：开/关 Alt+F12 隐身快捷键
+pub fn set_stealth_hotkey_enabled(on: bool) {
+    STEALTH_HOTKEY_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 隐身快捷键线程。RegisterHotKey 有线程亲和性（注册与反注册必须同线程），
+/// 所以注册常驻本线程、用 PeekMessage 轮询取消息；设置开关 150ms 内生效，
+/// 不要求重启。注册失败（组合键被占用）时只记一次日志，直到开关翻转才重试。
+pub fn spawn_stealth_hotkey(app: tauri::AppHandle, initial: bool) {
+    STEALTH_HOTKEY_ON.store(initial, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::thread::Builder::new()
+        .name("stealth-hotkey".into())
+        .spawn(move || {
+            let mut registered = false;
+            let mut gave_up = false; // 注册失败后不再反复尝试，等开关翻转重置
+            loop {
+                // 取空本线程消息队列（只关心 WM_HOTKEY，无需 Translate/Dispatch）
+                unsafe {
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        if msg.message == WM_HOTKEY && msg.wParam.0 as i32 == HOTKEY_ID {
+                            let cur = {
+                                use tauri::Manager;
+                                app.state::<crate::AppState>()
+                                    .stealth
+                                    .load(std::sync::atomic::Ordering::Relaxed)
+                            };
+                            crate::visibility::set_stealth(&app, !cur);
+                        }
+                    }
+                }
+                let want = STEALTH_HOTKEY_ON.load(std::sync::atomic::Ordering::Relaxed);
+                if want != registered {
+                    if want {
+                        unsafe {
+                            match RegisterHotKey(None, HOTKEY_ID, MOD_ALT, VK_F12.0 as u32) {
+                                Ok(()) => {
+                                    registered = true;
+                                    gave_up = false;
+                                    crate::flog!("[hotkey] Alt+F12 registered (stealth)");
+                                }
+                                Err(e) => {
+                                    crate::flog!(
+                                        "[hotkey] Alt+F12 register failed ({}); hotkey disabled until toggled again",
+                                        e
+                                    );
+                                    gave_up = true;
+                                }
+                            }
+                        }
+                    } else {
+                        unsafe {
+                            let _ = UnregisterHotKey(None, HOTKEY_ID);
+                        }
+                        registered = false;
+                        gave_up = false;
+                        crate::flog!("[hotkey] Alt+F12 unregistered");
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(150));
+                if gave_up {
+                    // 注册失败：休眠等设置翻转（开关翻转时 want != registered 仍会重试）
+                    loop {
+                        std::thread::sleep(Duration::from_millis(300));
+                        if STEALTH_HOTKEY_ON.load(std::sync::atomic::Ordering::Relaxed) != want {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+}

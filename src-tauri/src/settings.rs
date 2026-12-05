@@ -41,6 +41,9 @@ pub struct Settings {
     pub show_progress: bool,
     /// 开机自启动
     pub autostart: bool,
+    /// 临时隐身的全局快捷键（Alt+F12）；默认关闭。注册/反注册由
+    /// win32::spawn_stealth_hotkey 的线程实时跟随
+    pub stealth_hotkey: bool,
     /// 各窗口记住的位置
     pub positions: Positions,
     /// 界面缩放（0.7-1.6，1.0=标准尺寸）
@@ -68,6 +71,7 @@ impl Default for Settings {
             show_cover: true,
             show_progress: true,
             autostart: false,
+            stealth_hotkey: false,
             positions: HashMap::new(),
             ui_scale: 1.0,
             lyric_font_size: 15.0,
@@ -165,14 +169,16 @@ mod tests {
 
     #[test]
     fn sanitize_clamps_garbage_values() {
-        let mut s = Settings::default();
-        s.active_opacity = 5.0;
-        s.idle_opacity = -1.0;
-        s.ui_scale = 9.9;
-        s.lyric_font_size = 500.0;
-        s.hide_delay_secs = 9999;
-        s.lyric_style = "hacker".into();
-        s.lyric_trans = "yolo".into();
+        let mut s = Settings {
+            active_opacity: 5.0,
+            idle_opacity: -1.0,
+            ui_scale: 9.9,
+            lyric_font_size: 500.0,
+            hide_delay_secs: 9999,
+            lyric_style: "hacker".into(),
+            lyric_trans: "yolo".into(),
+            ..Settings::default()
+        };
         sanitize(&mut s);
         assert_eq!(s.active_opacity, 1.0);
         assert_eq!(s.idle_opacity, 0.0);
@@ -186,8 +192,10 @@ mod tests {
 
     #[test]
     fn old_style_value_survives() {
-        let mut s = Settings::default();
-        s.lyric_style = "scroll".into();
+        let mut s = Settings {
+            lyric_style: "scroll".into(),
+            ..Settings::default()
+        };
         sanitize(&mut s);
         assert_eq!(s.lyric_style, "scroll");
     }

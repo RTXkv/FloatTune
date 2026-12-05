@@ -436,19 +436,26 @@ impl Hysteresis {
     }
 }
 
-/// 电平看门狗：只在 SMTC 状态与声音**矛盾**时介入，返回纠正后的状态；
+/// 电平看门狗：只在**播放声明**与声音**矛盾**时介入，返回纠正后的状态；
 /// 否则返回 None（沿用原判定）。InfLink 正常时状态先于声音翻转，这里不会触发。
+///
+/// 声明对照的是本拍 base 判定（`claims_playing` / `claims_paused`），而非 SMTC raw——
+/// 声明可能来自 raw，也可能来自音频会话状态或 last_status 回退。2026-12-05 教训：
+/// 会话状态可能在静音时长时间卡在 Active（实测 158s），只对照 raw 时
+/// 「声明来自会话状态」的假 playing 是盲区（raw 早已正确变成 paused，
+/// (静音, paused) 落入“一致”分支永不纠正）。closed + 出声 不纠（收尾淡出）。
 ///
 /// `hold` = 切歌间隙 / 等新歌出声期间，此时的静音不算暂停。
 fn watchdog_status(
     w: &mut Hysteresis,
     sounding: Option<bool>,
-    raw: Option<&str>,
+    claims_playing: bool,
+    claims_paused: bool,
     hold: bool,
 ) -> Option<&'static str> {
-    match (sounding, raw) {
-        // 状态说在放，却一直没有声音：InfLink 的推送失效了，以声音为准
-        (Some(false), Some("playing")) => {
+    match (sounding, claims_playing, claims_paused) {
+        // 声明在放，却一直没有声音：以声音为准（声明的来源无关紧要）
+        (Some(false), true, _) => {
             w.update(false);
             if !hold && w.silent >= ticks_of(WATCH_SILENCE_MS) {
                 Some("paused")
@@ -456,8 +463,8 @@ fn watchdog_status(
                 None
             }
         }
-        // 状态说暂停，却一直在出声：同理
-        (Some(true), Some("paused") | Some("stopped")) => {
+        // 声明暂停，却一直在出声：同理
+        (Some(true), false, true) => {
             w.update(true);
             if w.sound >= ticks_of(WATCH_SOUND_MS) {
                 Some("playing")
@@ -465,7 +472,7 @@ fn watchdog_status(
                 None
             }
         }
-        // 状态与声音一致，或电平不可用（没有会话 / 被静音）：不介入
+        // 声明与声音一致，或电平不可用（没有会话 / 被静音）：不介入
         _ => {
             w.sound = 0;
             w.silent = 0;
@@ -600,7 +607,13 @@ fn watch(app: tauri::AppHandle, snapshot: Arc<Mutex<TrackSnapshot>>) {
         let hold = (title_changed_at.elapsed().as_millis() as u64) < ONSET_WAIT_MS
             && last_status == "playing"
             && !sounded_since_change;
-        let by_watchdog = watchdog_status(&mut watch, sounding, smtc_raw.as_deref(), hold);
+        let by_watchdog = watchdog_status(
+            &mut watch,
+            sounding,
+            base == "playing",
+            base == "paused",
+            hold,
+        );
         let (effective, lag_ms) = match by_watchdog {
             Some(s) => {
                 // 看门狗确认的暂停把变化时刻锚定到声音刚停的那一刻，隐藏延迟仍等于用户设定值
@@ -1486,20 +1499,37 @@ mod watchdog_tests {
         let need = ticks_of(WATCH_SILENCE_MS) as usize;
         let mut w = Hysteresis::default();
         for i in 1..need {
-            assert_eq!(watchdog_status(&mut w, Some(false), Some("playing"), false), None, "tick {i}");
+            assert_eq!(watchdog_status(&mut w, Some(false), true, false, false), None, "tick {i}");
         }
-        assert_eq!(watchdog_status(&mut w, Some(false), Some("playing"), false), Some("paused"));
+        assert_eq!(watchdog_status(&mut w, Some(false), true, false, false), Some("paused"));
         assert_eq!(w.silent as usize, need);
+    }
+
+    /// 2026-12-05 现场：会话状态静音时卡在 Active 158s，raw 早已正确报 paused，
+    /// 但 playing 声明来自会话状态——旧实现只对照 raw，此场景永远修不回来。
+    #[test]
+    fn inactive_claim_playing_is_paused_by_silence() {
+        let need = ticks_of(WATCH_SILENCE_MS) as usize;
+        let mut w = Hysteresis::default();
+        // 声明 playing 来自 inactive==Some(false)，raw 已经是 paused
+        for i in 1..need {
+            assert_eq!(
+                watchdog_status(&mut w, Some(false), true, true, false),
+                None,
+                "tick {i}"
+            );
+        }
+        assert_eq!(watchdog_status(&mut w, Some(false), true, true, false), Some("paused"));
     }
 
     #[test]
     fn track_gap_holds_off_the_pause() {
         let mut w = Hysteresis::default();
         for _ in 0..N {
-            assert_eq!(watchdog_status(&mut w, Some(false), Some("playing"), true), None);
+            assert_eq!(watchdog_status(&mut w, Some(false), true, false, true), None);
         }
         // 宽限一结束立即判暂停（静音早已够久）
-        assert_eq!(watchdog_status(&mut w, Some(false), Some("playing"), false), Some("paused"));
+        assert_eq!(watchdog_status(&mut w, Some(false), true, false, false), Some("paused"));
     }
 
     #[test]
@@ -1507,20 +1537,32 @@ mod watchdog_tests {
         let need = ticks_of(WATCH_SOUND_MS) as usize;
         let mut w = Hysteresis::default();
         for i in 1..need {
-            assert_eq!(watchdog_status(&mut w, Some(true), Some("paused"), false), None, "tick {i}");
+            assert_eq!(watchdog_status(&mut w, Some(true), false, true, false), None, "tick {i}");
         }
-        assert_eq!(watchdog_status(&mut w, Some(true), Some("paused"), false), Some("playing"));
-        assert_eq!(watchdog_status(&mut w, Some(true), Some("stopped"), false), Some("playing"));
+        assert_eq!(watchdog_status(&mut w, Some(true), false, true, false), Some("playing"));
     }
 
     #[test]
-    fn stays_out_when_raw_agrees_or_meter_unavailable() {
+    fn stays_out_when_claims_agree_or_meter_unavailable() {
         let mut w = Hysteresis::default();
         for _ in 0..N {
-            assert_eq!(watchdog_status(&mut w, Some(true), Some("playing"), false), None);
-            assert_eq!(watchdog_status(&mut w, Some(false), Some("paused"), false), None);
-            assert_eq!(watchdog_status(&mut w, None, Some("playing"), false), None);
-            assert_eq!(watchdog_status(&mut w, None, Some("paused"), false), None);
+            // 一致：声明 playing 且在出声
+            assert_eq!(watchdog_status(&mut w, Some(true), true, false, false), None);
+            // 一致：声明 paused 且静音
+            assert_eq!(watchdog_status(&mut w, Some(false), false, true, false), None);
+            // 电平不可用：无论声明什么都不介入
+            assert_eq!(watchdog_status(&mut w, None, true, false, false), None);
+            assert_eq!(watchdog_status(&mut w, None, false, true, false), None);
+        }
+    }
+
+    /// 网易云关闭收尾：base=closed（两个声明都不是）+ 出声残留 → 不介入，
+    /// 不得把 closed 纠回 playing
+    #[test]
+    fn closed_is_never_corrected_back_to_playing() {
+        let mut w = Hysteresis::default();
+        for _ in 0..N {
+            assert_eq!(watchdog_status(&mut w, Some(true), false, false, false), None);
         }
     }
 
@@ -1530,13 +1572,13 @@ mod watchdog_tests {
         let mut w = Hysteresis::default();
         // 离阈值差一拍时响了一声：重新计数（网易云卡顿造成的短暂出声不该被累积成暂停）
         for _ in 0..need - 1 {
-            assert_eq!(watchdog_status(&mut w, Some(false), Some("playing"), false), None);
+            assert_eq!(watchdog_status(&mut w, Some(false), true, false, false), None);
         }
-        assert_eq!(watchdog_status(&mut w, Some(true), Some("playing"), false), None);
+        assert_eq!(watchdog_status(&mut w, Some(true), true, false, false), None);
         for i in 1..need {
-            assert_eq!(watchdog_status(&mut w, Some(false), Some("playing"), false), None, "tick {i}");
+            assert_eq!(watchdog_status(&mut w, Some(false), true, false, false), None, "tick {i}");
         }
-        assert_eq!(watchdog_status(&mut w, Some(false), Some("playing"), false), Some("paused"));
+        assert_eq!(watchdog_status(&mut w, Some(false), true, false, false), Some("paused"));
     }
 }
 
