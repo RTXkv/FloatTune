@@ -16,6 +16,13 @@
   opacity: var(--idle-op);
 }
 
+/* 临时隐身（幽灵模式）：!important 压过任何内联/其他规则的 opacity 写入——
+   vis 监听器、恢复流程、show_mode 兜底 eval 都洗不掉它，只有 body 类的增删能切换 */
+body.ghost #app {
+  opacity: 0.08 !important;
+  pointer-events: none;
+}
+
 .strip-glass {
   position: absolute;
   inset: 3px 3px 12px;

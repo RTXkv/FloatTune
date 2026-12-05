@@ -155,8 +155,10 @@ fn spawn_region_passthrough(app: tauri::AppHandle) {
     std::thread::Builder::new()
         .name("region-passthrough".into())
         .spawn(move || {
+            let mut poll_tick: u64 = 0;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(30));
+                poll_tick += 1;
                 let locked = {
                     use tauri::Manager;
                     app.state::<AppState>()
@@ -170,8 +172,18 @@ fn spawn_region_passthrough(app: tauri::AppHandle) {
                     if crate::visibility::is_dissolved(label) {
                         continue;
                     }
-                    // 幽灵模式（临时隐身）整窗全穿透，轮询线程不得按区域恢复可点击
+                    // 幽灵模式（临时隐身）：整窗全穿透，轮询线程不得按区域恢复可点击。
+                    // 每 ~2s 重申一次穿透 + 幽灵类——渲染进程崩溃后 WebView2 会自动
+                    // 重载页面，body.ghost 类随页面消失（无任何日志），卡片会以正常
+                    // 透明度"回来"但点击仍穿透；重申让这种失联 2s 内自愈
                     if crate::visibility::is_ghosted(label) {
+                        if poll_tick.is_multiple_of(66) {
+                            let _ = w.set_ignore_cursor_events(true);
+                            let _ = w.eval(
+                                "document.body.classList.add('ghost');\
+                                 var a=document.getElementById('app'); if(a) a.style.opacity='0.08';",
+                            );
+                        }
                         continue;
                     }
                     let Ok(win_pos) = w.outer_position() else { continue };

@@ -135,8 +135,12 @@ fn run_dissolve(w: &tauri::WebviewWindow, app: &AppHandle, expected: Option<u64>
     let _ = w.set_ignore_cursor_events(true);
     // 同步分区穿透线程的状态缓存（轮询对已溶解窗口停摆，需外部告知实际值）
     crate::passthrough_note(&label, true);
-    // 淡出（前端 CSS 过渡 0.45s）→ 完全透明后 hide
-    let _ = w.eval("document.getElementById('app').style.opacity='0.004';");
+    // 淡出（前端 CSS 过渡 0.45s）→ 完全透明后 hide（顺带摘幽灵类，
+    // 否则 body.ghost 的 !important 会压过溶解用的 0.004 内联）
+    let _ = w.eval(
+        "document.body.classList.remove('ghost');\
+         document.getElementById('app').style.opacity='0.004';",
+    );
     let _ = app.emit_to(&label, "vis", false);
     let app2 = app.clone();
     std::thread::spawn(move || {
@@ -197,16 +201,18 @@ fn ghostify(w: &tauri::WebviewWindow, label: &str) -> bool {
         let _ = w.set_ignore_cursor_events(true);
         crate::passthrough_note(label, true);
         // 不发 vis 事件：前端 vis 监听器会把 opacity 写成 0.004/""，与幽灵档打架。
-        // eval 是 fire-and-forget，页面装载竞态下可能丢一次 → 300ms 后重发一次兜底
-        //（幂等字符串，重复执行无副作用）；失败落日志便于追查
-        const GHOST_OPACITY: &str = "document.getElementById('app').style.opacity='0.08';";
-        if let Err(e) = w.eval(GHOST_OPACITY) {
+        // 调光本体走 body.ghost CSS 类（!important，任何内联/其他规则都洗不掉），
+        // 内联 0.08 只是双保险；eval 是 fire-and-forget，页面装载竞态下可能丢一次
+        // → 300ms 后重发一次兜底（幂等字符串，重复执行无副作用）；失败落日志便于追查
+        const GHOST_ON: &str = "document.body.classList.add('ghost');\
+             var a=document.getElementById('app'); if(a) a.style.opacity='0.08';";
+        if let Err(e) = w.eval(GHOST_ON) {
             crate::flog!("[vis] ghost eval failed: {}", e);
         }
         let w2 = w.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(300));
-            let _ = w2.eval(GHOST_OPACITY);
+            let _ = w2.eval(GHOST_ON);
         });
         crate::flog!("[vis] ghost on {}", label);
     }
@@ -225,7 +231,10 @@ fn unghost(w: &tauri::WebviewWindow, label: &str, clickthrough_lock: bool) -> bo
     if first {
         let _ = w.set_ignore_cursor_events(clickthrough_lock);
         crate::passthrough_note(label, clickthrough_lock);
-        let _ = w.eval("document.getElementById('app').style.opacity='';");
+        let _ = w.eval(
+            "document.body.classList.remove('ghost');\
+             var a=document.getElementById('app'); if(a) a.style.opacity='';",
+        );
         crate::flog!("[vis] ghost off {}", label);
     }
     first
@@ -254,6 +263,12 @@ pub fn update_visibility(app: &AppHandle) {
 
     if visible {
         if hidden {
+            if stealth {
+                // 走到恢复分支说明 stealth 已被判定为可见 —— 标志与可见性判定失联，
+                // 幽灵类可能还挂在页面上（!important 会压过恢复的淡回），先摘掉
+                crate::flog!("[vis] WARNING: restore while stealth flag set (flag lost?)");
+                let _ = w.eval("document.body.classList.remove('ghost');");
+            }
             // 恢复：mark_onscreen 推进代数，使 dissolve 的 hide 定时器等旧任务失效
             crate::flog!("[vis] restore {} tid={:?}", s.mode, std::thread::current().id());
             mark_onscreen(&s.mode);
